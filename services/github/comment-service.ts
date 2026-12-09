@@ -33,6 +33,7 @@ export class CommentService {
     body: string,
     marker: string,
   ): Promise<void> {
+    let authenticatedUserId: number | null | undefined
     for (let page = 1; ; page++) {
       const { data } = await this.octokit.request(
         'GET /repos/{owner}/{repo}/issues/{issue_number}/comments',
@@ -44,16 +45,41 @@ export class CommentService {
           headers: { 'X-GitHub-Api-Version': API_VERSION },
         },
       )
-      if (
-        data.some(
-          (comment) =>
-            comment.user?.type === 'Bot' && comment.body?.includes(marker),
-        )
+      const matchingComments = data.filter(
+        (comment) => comment.user && comment.body?.includes(marker),
       )
+      if (matchingComments.some((comment) => comment.user?.type === 'Bot'))
         return
+      if (matchingComments.length) {
+        if (authenticatedUserId === undefined)
+          authenticatedUserId = await this.getAuthenticatedUserId()
+        if (
+          authenticatedUserId !== null &&
+          matchingComments.some(
+            (comment) => comment.user?.id === authenticatedUserId,
+          )
+        )
+          return
+      }
       if (data.length < 100) break
     }
     await this.createComment(issueNumber, `${body}\n\n${marker}`)
+  }
+
+  private async getAuthenticatedUserId(): Promise<number | null> {
+    const auth = await this.octokit.auth()
+    if (
+      auth &&
+      typeof auth === 'object' &&
+      'tokenType' in auth &&
+      (auth.tokenType === 'installation' || auth.tokenType === 'app')
+    )
+      return null
+
+    const { data } = await this.octokit.request('GET /user', {
+      headers: { 'X-GitHub-Api-Version': API_VERSION },
+    })
+    return data.id
   }
 
   /**

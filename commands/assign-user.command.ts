@@ -18,7 +18,7 @@ export class AssignUserCommand implements Command {
     const { issue, config } = context
     const { issueService } = services
 
-    const targetUsername = this.parsedCommand.targetUsername
+    const targetUsername = this.parsedCommand.targetUsername?.trim()
 
     core.info(`Starting issue assignment to user`)
 
@@ -33,10 +33,17 @@ export class AssignUserCommand implements Command {
     const issueNumber = Number(issue?.number)
     await issueService.assignWithLabel(
       issueNumber,
-      targetUsername.trim(),
+      targetUsername,
       config.assignedLabel,
     )
-    if (!config.assignmentCommentOnEvent) {
+
+    const targetLogin = targetUsername.toLowerCase()
+    const alreadyAssigned =
+      issue?.assignees?.some(
+        ({ login }: { login: string }): boolean =>
+          login.toLowerCase() === targetLogin,
+      ) || issue?.assignee?.login.toLowerCase() === targetLogin
+    if (!config.assignmentCommentOnEvent || alreadyAssigned) {
       await postAssignmentComment(issueNumber, targetUsername, config, services)
     }
 

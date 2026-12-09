@@ -166,20 +166,6 @@ Maintainer `/assign` and `/unassign` commands and scheduled unassignments retain
 their existing behavior. Approval mode does not store pending requests or perform
 approval; a subsequent workflow step or external service must handle that.
 
-### Contributor messages after assignment
-
-Run the action on `issues: assigned` to post `assigned_newcomer_text` or `assigned_text`
-on the GitHub issue after a Discord approval or a direct GitHub assignment. The
-workflow needs `issues: write` to post the comment and `pull-requests: read` to
-look up merged PRs. Use the [Discord buttons workflow](examples/assignment-requests.yml)
-or the [GitHub review workflow](examples/github-review.yml).
-
-When `/assign` or `/assign-me` assigns a contributor using a GitHub App or personal
-access token, set `assignment_comment_on_event: "true"` on the comment-triggered
-action so only the assignment-triggered run sends the contributor message. Keep
-the default when commands use `GITHUB_TOKEN`. Assignments made with that token
-do not start another workflow run.
-
 ```yaml
 name: Review assignment requests
 on:
@@ -210,6 +196,20 @@ Replace `<commit-sha>` with a built commit from this fork. Detection needs only
 issue-read permission; maintainer mutation commands need issue-write permission.
 Use `comment_id` to deduplicate edited comments in the approval integration, and
 recheck issue state and assignees before assigning after approval.
+
+### Contributor messages after assignment
+
+Run the action on `issues: assigned` to post `assigned_newcomer_text` or `assigned_text`
+on the GitHub issue after a Discord approval or a direct GitHub assignment. The
+workflow needs `issues: write` to post the comment and `pull-requests: read` to
+look up merged PRs. Use the [Discord buttons workflow](examples/assignment-requests.yml)
+or the [GitHub review workflow](examples/github-review.yml).
+
+When `/assign` or `/assign-me` assigns a contributor using a GitHub App or personal
+access token, set `assignment_comment_on_event: "true"` on the comment-triggered
+action so only the assignment-triggered run sends the contributor message. Keep
+the default when commands use `GITHUB_TOKEN`. Assignments made with that token
+do not start another workflow run.
 
 ## Discord assignment request notifications
 

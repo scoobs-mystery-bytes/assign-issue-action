@@ -38,6 +38,7 @@ describe('StatsService', () => {
 
       const stats = await statsService.getContributorStats('testuser')
 
+      expect(stats.historyAvailable).toBe(true)
       expect(stats.prs_total).toBe(5)
       expect(stats.prs_merged).toBe(3)
       expect(stats.prs_unmerged).toBe(2)
@@ -57,6 +58,17 @@ describe('StatsService', () => {
       expect(stats.prs_merged).toBe(0)
       expect(stats.prs_unmerged).toBe(0)
       expect(stats.prs_merged_percentage).toBe(0)
+    })
+
+    it('distinguishes a failed lookup from no merged PRs', async () => {
+      mockOctokit.request = mock(() =>
+        Promise.reject(new Error('Search unavailable')),
+      ) as unknown as typeof mockOctokit.request
+
+      const stats = await statsService.getContributorStats('testuser')
+
+      expect(stats.historyAvailable).toBe(false)
+      expect(stats.prs_merged).toBe(0)
     })
 
     it('should calculate 0% for all unmerged PRs', async () => {

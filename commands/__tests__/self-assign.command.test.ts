@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, mock } from 'bun:test'
 import { differenceInDays } from 'date-fns'
 import { SelfAssignCommand } from '../self-assign.command'
+import type { CommandContext, CommandServices } from '../types'
 
 const mockCreateComment = mock(() => Promise.resolve())
 const mockAssignWithLabel = mock(() => Promise.resolve())
@@ -11,7 +12,6 @@ const mockGetAssignmentCountPerLabel = mock(() => Promise.resolve(new Map()))
 const mockSearchIssues = mock(() =>
   Promise.resolve({ total_count: 0, items: [] }),
 )
-const mockIsNewcomer = mock(() => Promise.resolve(false))
 const mockInfo = mock(() => {})
 const mockSetOutput = mock(() => {})
 
@@ -31,6 +31,28 @@ describe('SelfAssignCommand', () => {
     mockGetLatestAssignmentDate.mockClear()
     mockInfo.mockClear()
     mockSetOutput.mockClear()
+  })
+
+  it('defers the comment after a successful self-assignment', async () => {
+    const context = {
+      issue: { number: 123, state: 'open', assignees: [] },
+      comment: { user: { login: 'user1' } },
+      config: { assignedLabel: 'Assigned', assignmentCommentOnEvent: true },
+      repoOwner: 'test-owner',
+      repoName: 'test-repo',
+    } as CommandContext
+    const services = {
+      issueService: { assignWithLabel: mockAssignWithLabel },
+      commentService: { createTemplatedComment: mockCreateComment },
+      validator: { validateAssignment: () => Promise.resolve({ valid: true }) },
+    } as unknown as CommandServices
+
+    const result = await command.execute(context, services)
+
+    expect(result.success).toBe(true)
+    expect(mockAssignWithLabel).toHaveBeenCalledWith(123, 'user1', 'Assigned')
+    expect(mockCreateComment).not.toHaveBeenCalled()
+    expect(mockSetOutput).toHaveBeenCalledWith('assigned', 'yes')
   })
 
   describe('already assigned handling', () => {
@@ -111,9 +133,6 @@ describe('SelfAssignCommand', () => {
             }),
           isIssuePinned: () => false,
         } as any,
-        newcomerChecker: {
-          isNewcomer: mockIsNewcomer,
-        },
       }
 
       const result = await command.execute(context as any, services as any)
@@ -207,9 +226,6 @@ describe('SelfAssignCommand', () => {
             }),
           isIssuePinned: () => false,
         } as any,
-        newcomerChecker: {
-          isNewcomer: mockIsNewcomer,
-        },
       }
 
       const result = await command.execute(context as any, services as any)
@@ -306,9 +322,6 @@ describe('SelfAssignCommand', () => {
             }),
           isIssuePinned: () => false,
         } as any,
-        newcomerChecker: {
-          isNewcomer: mockIsNewcomer,
-        },
       }
 
       await command.execute(context as any, services as any)

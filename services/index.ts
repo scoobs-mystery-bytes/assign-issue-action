@@ -4,7 +4,6 @@
 export {
   AssignmentValidator,
   type IssueContext,
-  NewcomerChecker,
   type ValidationResult,
 } from './assignment'
 export {

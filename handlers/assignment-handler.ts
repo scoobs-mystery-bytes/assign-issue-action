@@ -1,8 +1,7 @@
 import { context } from '@actions/github'
 import { createOctokitClient, getConfig } from '../core'
-import { NewcomerChecker } from '../services/assignment'
 import { postAssignmentComment } from '../services/assignment/assignment-comment'
-import { CommentService, IssueService, StatsService } from '../services/github'
+import { CommentService, StatsService } from '../services/github'
 
 export async function handleAssignment(): Promise<void> {
   const { action, assignee, issue } = context.payload
@@ -18,7 +17,6 @@ export async function handleAssignment(): Promise<void> {
     config,
     {
       commentService: new CommentService(octokit, repo),
-      newcomerChecker: new NewcomerChecker(new IssueService(octokit, repo)),
       statsService: new StatsService(octokit, repo),
     },
     `<!-- assignment-comment:${context.runId} -->`,

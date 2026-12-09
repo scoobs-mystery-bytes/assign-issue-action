@@ -353,7 +353,7 @@ describe('CommentHandler approval mode', () => {
     expect(outputs.get('assignment_requested')).toBe('no')
   })
 
-  it('defers the maintainer assignment comment when using the assigned event', async () => {
+  it('skips the maintainer assignment comment when assignmentCommentOnEvent is set', async () => {
     config.assignmentCommentOnEvent = true
     payload.comment.user.login = 'maintainer'
     payload.comment.body = '/assign @contributor'
@@ -407,6 +407,13 @@ describe('CommentHandler approval mode', () => {
       })
 
       await handleAssignment()
+      expect(
+        request.mock.calls.filter(
+          ([route, options]) =>
+            route === 'GET /search/issues' &&
+            String(options?.q).includes('is:merged'),
+        ),
+      ).toHaveLength(1)
       await handleAssignment()
 
       expect(comments.map(({ body }) => body)).toEqual([

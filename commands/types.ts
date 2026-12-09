@@ -1,9 +1,6 @@
 import type { WebhookPayload } from '@actions/github/lib/interfaces'
 import type { ActionConfig } from '../core'
-import type {
-  AssignmentValidator,
-  NewcomerChecker,
-} from '../services/assignment'
+import type { AssignmentValidator } from '../services/assignment'
 import type {
   CommentService,
   IssueService,
@@ -39,7 +36,6 @@ export interface CommandServices {
   teamService: TeamService
   statsService: StatsService
   validator: AssignmentValidator
-  newcomerChecker: NewcomerChecker
 }
 
 export interface CommandResult {
