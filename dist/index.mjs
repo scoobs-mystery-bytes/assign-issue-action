@@ -42458,6 +42458,7 @@ function loadConfig() {
 	if (!githubToken) throw new Error("Missing required input: github_token");
 	const discordButtonsEnabled = getInput("discord_buttons_enabled") === "true";
 	const maintainersInput = getInput("maintainers");
+	const maxAssignmentsInput = getInput("max_assignments") || "3";
 	const maxOverallLabelsInput = getInput("max_overall_assignment_labels");
 	const reminderDaysInput = getInput("reminder_days");
 	let reminderDays = "auto";
@@ -42487,7 +42488,7 @@ function loadConfig() {
 		discordHandlerUrl: getInput("discord_handler_url"),
 		allowSelfAssignAuthor: getInput("allow_self_assign_author") !== "false",
 		blockAssignment: getInput("block_assignment") === "true",
-		maxAssignments: Number.parseInt(getInput("max_assignments") || "3", 10),
+		maxAssignments: maxAssignmentsInput === "unlimited" ? Number.POSITIVE_INFINITY : Number.parseInt(maxAssignmentsInput, 10),
 		maxOverallAssignmentLabels: maxOverallLabelsInput ? maxOverallLabelsInput.split(",").map((l) => l.trim()).filter(Boolean) : [],
 		maxOverallAssignmentCount: Number.parseInt(getInput("max_overall_assignment_count") || "0", 10),
 		enableReminder: getInput("enable_reminder") === "true",
@@ -42621,6 +42622,7 @@ var AssignmentValidator = class {
 	*/
 	async hasReachedMaxAssignments(username) {
 		const { maxAssignments } = this.config;
+		if (maxAssignments === Number.POSITIVE_INFINITY) return { valid: true };
 		const count = await this.issueService.getAssignmentCount(username);
 		return {
 			valid: count < maxAssignments,

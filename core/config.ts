@@ -104,6 +104,7 @@ export function loadConfig(): ActionConfig {
   const discordButtonsEnabled =
     core.getInput(INPUTS.DISCORD_BUTTONS_ENABLED) === 'true'
   const maintainersInput = core.getInput(INPUTS.MAINTAINERS)
+  const maxAssignmentsInput = core.getInput(INPUTS.MAX_ASSIGNMENTS) || '3'
   const maxOverallLabelsInput = core.getInput(
     INPUTS.MAX_OVERALL_ASSIGNMENT_LABELS,
   )
@@ -153,10 +154,10 @@ export function loadConfig(): ActionConfig {
     blockAssignment: core.getInput('block_assignment') === 'true',
 
     // Assignment limits
-    maxAssignments: Number.parseInt(
-      core.getInput(INPUTS.MAX_ASSIGNMENTS) || '3',
-      10,
-    ),
+    maxAssignments:
+      maxAssignmentsInput === 'unlimited'
+        ? Number.POSITIVE_INFINITY
+        : Number.parseInt(maxAssignmentsInput, 10),
     maxOverallAssignmentLabels: maxOverallLabelsInput
       ? maxOverallLabelsInput
           .split(',')

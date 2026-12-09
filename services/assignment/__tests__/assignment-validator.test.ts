@@ -262,6 +262,18 @@ describe('AssignmentValidator', () => {
   })
 
   describe('validateAssignment', () => {
+    it('skips both assignment counts when the limits are disabled', async () => {
+      config.maxAssignments = Number.POSITIVE_INFINITY
+      config.maxOverallAssignmentLabels = ['bug']
+      config.maxOverallAssignmentCount = 0
+
+      expect(await validator.validateAssignment(mockIssue, 'user1')).toEqual({
+        valid: true,
+      })
+      expect(mockIssueService.getAssignmentCount).not.toHaveBeenCalled()
+      expect(mockIssueService.getAssignmentCountPerLabel).not.toHaveBeenCalled()
+    })
+
     it('should return valid for all passing checks', async () => {
       const result = await validator.validateAssignment(mockIssue, 'user1')
       expect(result.valid).toBe(true)

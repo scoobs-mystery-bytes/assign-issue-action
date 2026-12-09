@@ -261,7 +261,7 @@ inputs:
       We appreciate your contribution and are here to help if needed!
 
   max_assignments:
-    description: "Maximum number of issues a user can be assigned to at once"
+    description: "Maximum number of open assignments per user. Set to unlimited to disable this limit."
     required: false
     default: "3"
   max_assignments_text:
@@ -291,8 +291,8 @@ inputs:
     default: "good first issue,good second issue"
   max_overall_assignment_count:
     description: >
-      The maximum number of open (assigned) issues across the labels listed in
-      `max_overall_assignment_labels` that a single user can hold at once.
+      Maximum number of assignments per user for each label in
+      `max_overall_assignment_labels`. Set to 0 to disable these limits.
     required: false
     default: "2"
   max_overall_assignment_text:
