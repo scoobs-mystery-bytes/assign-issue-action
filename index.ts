@@ -1,6 +1,7 @@
 import * as core from '@actions/core'
 import { context } from '@actions/github'
 
+import { handleAssignment } from './handlers/assignment-handler'
 import CommentHandler from './handlers/comment-handler'
 import ScheduleHandler from './handlers/schedule-handler'
 
@@ -11,6 +12,8 @@ import ScheduleHandler from './handlers/schedule-handler'
     if (event === 'issue_comment') {
       const cmtHandler = new CommentHandler()
       await cmtHandler.handle_issue_comment()
+    } else if (event === 'issues') {
+      await handleAssignment()
     } else if (event === 'workflow_dispatch' || event === 'schedule') {
       const scheduleHandler = new ScheduleHandler()
       await scheduleHandler.handle_unassignments()

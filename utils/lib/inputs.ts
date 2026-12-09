@@ -23,6 +23,7 @@ export enum INPUTS {
   DAYS_UNTIL_UNASSIGN = 'days_until_unassign',
   STALE_ASSIGNMENT_LABEL = 'stale_assignment_label',
 
+  ASSIGNMENT_COMMENT_ON_EVENT = 'assignment_comment_on_event',
   ASSIGNED_TEXT = 'assigned_text',
   ASSIGNED_NEWCOMER_TEXT = 'assigned_newcomer_text',
   UNASSIGNED_TEXT = 'unassigned_text',

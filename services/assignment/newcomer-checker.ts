@@ -5,12 +5,12 @@ export class NewcomerChecker {
   constructor(private readonly issueService: IssueService) {}
 
   /**
-   * Check if a user is a newcomer (has never opened a PR in this repo)
+   * Check whether a user has yet to merge a PR in this repository.
    */
   async isNewcomer(username: string): Promise<boolean> {
     try {
       const result = await this.issueService.searchIssues(
-        `is:pr author:${username}`,
+        `is:pr author:${username} is:merged`,
       )
       return result.total_count === 0
     } catch (error) {

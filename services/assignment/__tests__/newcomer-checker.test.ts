@@ -23,7 +23,7 @@ describe('NewcomerChecker', () => {
   })
 
   describe('isNewcomer', () => {
-    it('should return true when user has no PRs', async () => {
+    it('should return true when user has no merged PRs', async () => {
       mockIssueService.searchIssues.mockResolvedValueOnce({
         total_count: 0,
         items: [],
@@ -33,11 +33,11 @@ describe('NewcomerChecker', () => {
 
       expect(result).toBe(true)
       expect(mockIssueService.searchIssues).toHaveBeenCalledWith(
-        'is:pr author:new-user',
+        'is:pr author:new-user is:merged',
       )
     })
 
-    it('should return false when user has PRs', async () => {
+    it('should return false when user has merged PRs', async () => {
       mockIssueService.searchIssues.mockResolvedValueOnce({
         total_count: 5,
         items: [{}, {}, {}, {}, {}],

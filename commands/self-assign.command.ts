@@ -1,5 +1,6 @@
 import * as core from '@actions/core'
-import { add, format, differenceInDays } from 'date-fns'
+import { differenceInDays } from 'date-fns'
+import { postAssignmentComment } from '../services/assignment/assignment-comment'
 import type {
   Command,
   CommandContext,
@@ -13,13 +14,7 @@ export class SelfAssignCommand implements Command {
     services: CommandServices,
   ): Promise<CommandResult> {
     const { issue, comment, config } = context
-    const {
-      issueService,
-      commentService,
-      validator,
-      newcomerChecker,
-      statsService,
-    } = services
+    const { issueService, commentService, validator } = services
     const username = comment?.user?.login
 
     core.info(
@@ -162,47 +157,15 @@ export class SelfAssignCommand implements Command {
 
     core.info(`🤖 Assigning @${username} to issue #${issue?.number}`)
 
-    // Check if newcomer
-    const isNewcomer = await newcomerChecker.isNewcomer(username)
-    const commentTemplate = isNewcomer
-      ? config.assignedNewcomerText
-      : config.assignedText
-
-    core.info(
-      `🤖 User @${username} is ${isNewcomer ? 'a newcomer' : 'a returning contributor'}`,
+    const issueNumber = Number(issue?.number)
+    await issueService.assignWithLabel(
+      issueNumber,
+      username,
+      config.assignedLabel,
     )
-
-    // Fetch PR stats for the contributor
-    const stats = await statsService.getContributorStats(username)
-    core.info(
-      `🤖 @${username} has ${stats.prs_total} PRs (${stats.prs_merged} merged, ${stats.prs_merged_percentage}%)`,
-    )
-
-    // Assign and post comment
-    await Promise.all([
-      issueService.assignWithLabel(
-        Number(issue?.number),
-        username,
-        config.assignedLabel,
-      ),
-      commentService.createTemplatedComment(
-        Number(issue?.number),
-        commentTemplate,
-        {
-          total_days: config.daysUntilUnassign,
-          unassigned_date: format(
-            add(new Date(), { days: config.daysUntilUnassign }),
-            'dd LLLL y',
-          ),
-          handle: username,
-          pin_label: config.pinLabel,
-          prs_total: stats.prs_total,
-          prs_merged: stats.prs_merged,
-          prs_unmerged: stats.prs_unmerged,
-          prs_merged_percentage: stats.prs_merged_percentage,
-        },
-      ),
-    ])
+    if (!config.assignmentCommentOnEvent) {
+      await postAssignmentComment(issueNumber, username, config, services)
+    }
 
     core.info(`🤖 Issue #${issue?.number} assigned!`)
     core.setOutput('assigned', 'yes')

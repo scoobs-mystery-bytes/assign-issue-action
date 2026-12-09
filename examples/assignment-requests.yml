@@ -3,13 +3,15 @@ name: Assignment requests
 on:
   issue_comment:
     types: [created]
+  issues:
+    types: [assigned]
 
 permissions:
   issues: write
 
 jobs:
   notify:
-    if: ${{ !github.event.issue.pull_request }}
+    if: ${{ github.event_name == 'issue_comment' && !github.event.issue.pull_request }}
     runs-on: ubuntu-latest
     steps:
       - name: Create optional GitHub App token
@@ -25,6 +27,7 @@ jobs:
       - uses: scoobs-mystery-bytes/assign-issue-action@REPLACE_WITH_BUILT_COMMIT_SHA
         with:
           github_token: ${{ steps.app-token.outputs.token || github.token }}
+          assignment_comment_on_event: ${{ steps.app-token.outputs.token != '' }}
           max_assignments: "10"
           required_label: "ready for development"
           enable_auto_suggestion: "true"
@@ -33,3 +36,12 @@ jobs:
           discord_bot_token: ${{ secrets.DISCORD_BOT_TOKEN }}
           discord_channel_id: ${{ vars.DISCORD_CHANNEL_ID }}
           discord_button_secret: ${{ secrets.DISCORD_BUTTON_SECRET }}
+
+  assignment-comment:
+    if: github.event_name == 'issues'
+    permissions:
+      issues: write
+      pull-requests: read
+    runs-on: ubuntu-latest
+    steps:
+      - uses: scoobs-mystery-bytes/assign-issue-action@REPLACE_WITH_BUILT_COMMIT_SHA

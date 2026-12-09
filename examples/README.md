@@ -29,9 +29,11 @@ The fork also supports the [basic automatic-assignment workflow](../README.md#ba
 Copy [github-review.yml](github-review.yml), replace its action commit, and save it
 on the default branch. Eligible `/assign-me` comments emit request outputs and write
 a review link to the workflow log. The example does not assign anyone, store a queue,
-or post receipt/decision comments. A maintainer must assign through GitHub, or your
-own integration must consume the outputs and recheck eligibility before assignment.
-No hosted handler, custom GitHub token, or Discord credentials are needed.
+or post receipt comments. Once a maintainer assigns the issue on GitHub, the
+`issues: assigned` run posts a welcome to contributors with no merged PRs in the
+repository and a thank-you to returning contributors. The buttons example uses the
+same assignment event after an approval in Discord. No hosted handler, custom
+GitHub token, or Discord credentials are needed for GitHub-only review.
 
 ## Discord webhook notifications without buttons
 

@@ -22,6 +22,7 @@ export interface ActionConfig {
   maintainers: string[]
   enableAutoSuggestion: boolean
   requireApproval: boolean
+  assignmentCommentOnEvent?: boolean
   discordWebhookUrl: string
   discordButtonsEnabled: boolean
   discordBotToken: string
@@ -174,6 +175,8 @@ export function loadConfig(): ActionConfig {
     reminderDays,
 
     // Text templates with backward compatibility
+    assignmentCommentOnEvent:
+      core.getInput(INPUTS.ASSIGNMENT_COMMENT_ON_EVENT) === 'true',
     assignedText: getInputWithDeprecation(
       INPUTS.ASSIGNED_TEXT,
       INPUTS.ASSIGNED_COMMENT,

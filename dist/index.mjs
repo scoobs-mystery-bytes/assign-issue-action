@@ -37400,6 +37400,1002 @@ function getOctokit(token, options, ...additionalPlugins) {
     return new GitHubWithPlugins(getOctokitOptions(token, options));
 }
 //# sourceMappingURL=github.js.map
+// EXTERNAL MODULE: ./node_modules/bottleneck/light.js
+var light = __nccwpck_require__(3251);
+;// CONCATENATED MODULE: ./node_modules/@octokit/plugin-throttling/dist-bundle/index.js
+// pkg/dist-src/index.js
+
+
+// pkg/dist-src/version.js
+var plugin_throttling_dist_bundle_VERSION = "0.0.0-development";
+
+// pkg/dist-src/wrap-request.js
+var dist_bundle_noop = () => Promise.resolve();
+function wrapRequest(state, request, options) {
+  return state.retryLimiter.schedule(doRequest, state, request, options);
+}
+async function doRequest(state, request, options) {
+  const { pathname } = new URL(options.url, "http://github.test");
+  const isAuth = isAuthRequest(options.method, pathname);
+  const isWrite = !isAuth && options.method !== "GET" && options.method !== "HEAD";
+  const isSearch = options.method === "GET" && pathname.startsWith("/search/");
+  const isGraphQL = pathname.startsWith("/graphql");
+  const retryCount = ~~request.retryCount;
+  const jobOptions = retryCount > 0 ? { priority: 0, weight: 0 } : {};
+  if (state.clustering) {
+    jobOptions.expiration = 1e3 * 60;
+  }
+  if (isWrite || isGraphQL) {
+    await state.write.key(state.id).schedule(jobOptions, dist_bundle_noop);
+  }
+  if (isWrite && state.triggersNotification(pathname)) {
+    await state.notifications.key(state.id).schedule(jobOptions, dist_bundle_noop);
+  }
+  if (isSearch) {
+    await state.search.key(state.id).schedule(jobOptions, dist_bundle_noop);
+  }
+  const req = (isAuth ? state.auth : state.global).key(state.id).schedule(jobOptions, request, options);
+  if (isGraphQL) {
+    const res = await req;
+    if (res.data.errors != null && res.data.errors.some((error) => error.type === "RATE_LIMITED")) {
+      const error = Object.assign(new Error("GraphQL Rate Limit Exceeded"), {
+        response: res,
+        data: res.data
+      });
+      throw error;
+    }
+  }
+  return req;
+}
+function isAuthRequest(method, pathname) {
+  return method === "PATCH" && // https://docs.github.com/en/rest/apps/apps?apiVersion=2022-11-28#create-a-scoped-access-token
+  /^\/applications\/[^/]+\/token\/scoped$/.test(pathname) || method === "POST" && // https://docs.github.com/en/rest/apps/oauth-applications?apiVersion=2022-11-28#reset-a-token
+  (/^\/applications\/[^/]+\/token$/.test(pathname) || // https://docs.github.com/en/rest/apps/apps?apiVersion=2022-11-28#create-an-installation-access-token-for-an-app
+  /^\/app\/installations\/[^/]+\/access_tokens$/.test(pathname) || // https://docs.github.com/en/apps/oauth-apps/building-oauth-apps/authorizing-oauth-apps
+  pathname === "/login/oauth/access_token");
+}
+
+// pkg/dist-src/generated/triggers-notification-paths.js
+var triggers_notification_paths_default = [
+  "/orgs/{org}/invitations",
+  "/orgs/{org}/invitations/{invitation_id}",
+  "/orgs/{org}/teams/{team_slug}/discussions",
+  "/orgs/{org}/teams/{team_slug}/discussions/{discussion_number}/comments",
+  "/repos/{owner}/{repo}/collaborators/{username}",
+  "/repos/{owner}/{repo}/commits/{commit_sha}/comments",
+  "/repos/{owner}/{repo}/issues",
+  "/repos/{owner}/{repo}/issues/{issue_number}/comments",
+  "/repos/{owner}/{repo}/issues/{issue_number}/sub_issue",
+  "/repos/{owner}/{repo}/issues/{issue_number}/sub_issues/priority",
+  "/repos/{owner}/{repo}/pulls",
+  "/repos/{owner}/{repo}/pulls/{pull_number}/comments",
+  "/repos/{owner}/{repo}/pulls/{pull_number}/comments/{comment_id}/replies",
+  "/repos/{owner}/{repo}/pulls/{pull_number}/merge",
+  "/repos/{owner}/{repo}/pulls/{pull_number}/requested_reviewers",
+  "/repos/{owner}/{repo}/pulls/{pull_number}/reviews",
+  "/repos/{owner}/{repo}/releases",
+  "/teams/{team_id}/discussions",
+  "/teams/{team_id}/discussions/{discussion_number}/comments"
+];
+
+// pkg/dist-src/route-matcher.js
+function routeMatcher(paths) {
+  const regexes = paths.map(
+    (path) => path.split("/").map((c) => c.startsWith("{") ? "(?:.+?)" : c).join("/")
+  );
+  const regex2 = `^(?:${regexes.map((r) => `(?:${r})`).join("|")})[^/]*$`;
+  return new RegExp(regex2, "i");
+}
+
+// pkg/dist-src/index.js
+var regex = routeMatcher(triggers_notification_paths_default);
+var triggersNotification = regex.test.bind(regex);
+var groups = {};
+var createGroups = function(Bottleneck, common) {
+  groups.global = new Bottleneck.Group({
+    id: "octokit-global",
+    maxConcurrent: 10,
+    ...common
+  });
+  groups.auth = new Bottleneck.Group({
+    id: "octokit-auth",
+    maxConcurrent: 1,
+    ...common
+  });
+  groups.search = new Bottleneck.Group({
+    id: "octokit-search",
+    maxConcurrent: 1,
+    minTime: 2e3,
+    ...common
+  });
+  groups.write = new Bottleneck.Group({
+    id: "octokit-write",
+    maxConcurrent: 1,
+    minTime: 1e3,
+    ...common
+  });
+  groups.notifications = new Bottleneck.Group({
+    id: "octokit-notifications",
+    maxConcurrent: 1,
+    minTime: 3e3,
+    ...common
+  });
+};
+function throttling(octokit, octokitOptions) {
+  const {
+    enabled = true,
+    Bottleneck = light,
+    id = "no-id",
+    timeout = 1e3 * 60 * 2,
+    // Redis TTL: 2 minutes
+    connection
+  } = octokitOptions.throttle || {};
+  if (!enabled) {
+    return {};
+  }
+  const common = { timeout };
+  if (typeof connection !== "undefined") {
+    common.connection = connection;
+  }
+  if (groups.global == null) {
+    createGroups(Bottleneck, common);
+  }
+  const state = Object.assign(
+    {
+      clustering: connection != null,
+      triggersNotification,
+      fallbackSecondaryRateRetryAfter: 60,
+      retryAfterBaseValue: 1e3,
+      retryLimiter: new Bottleneck(),
+      id,
+      ...groups
+    },
+    octokitOptions.throttle
+  );
+  if (typeof state.onSecondaryRateLimit !== "function" || typeof state.onRateLimit !== "function") {
+    throw new Error(`octokit/plugin-throttling error:
+        You must pass the onSecondaryRateLimit and onRateLimit error handlers.
+        See https://octokit.github.io/rest.js/#throttling
+
+        const octokit = new Octokit({
+          throttle: {
+            onSecondaryRateLimit: (retryAfter, options) => {/* ... */},
+            onRateLimit: (retryAfter, options) => {/* ... */}
+          }
+        })
+    `);
+  }
+  const events = {};
+  const emitter = new Bottleneck.Events(events);
+  events.on("secondary-limit", state.onSecondaryRateLimit);
+  events.on("rate-limit", state.onRateLimit);
+  events.on(
+    "error",
+    (e) => octokit.log.warn("Error in throttling-plugin limit handler", e)
+  );
+  state.retryLimiter.on("failed", async function(error, info) {
+    const [state2, request, options] = info.args;
+    const { pathname } = new URL(options.url, "http://github.test");
+    const shouldRetryGraphQL = pathname.startsWith("/graphql") && error.status !== 401;
+    if (!(shouldRetryGraphQL || error.status === 403 || error.status === 429)) {
+      return;
+    }
+    const retryCount = ~~request.retryCount;
+    request.retryCount = retryCount;
+    options.request.retryCount = retryCount;
+    const { wantRetry, retryAfter = 0 } = await (async function() {
+      if (/\bsecondary rate\b/i.test(error.message)) {
+        const retryAfter2 = Number(error.response.headers["retry-after"]) || state2.fallbackSecondaryRateRetryAfter;
+        const wantRetry2 = await emitter.trigger(
+          "secondary-limit",
+          retryAfter2,
+          options,
+          octokit,
+          retryCount
+        );
+        return { wantRetry: wantRetry2, retryAfter: retryAfter2 };
+      }
+      if (error.response.headers != null && error.response.headers["x-ratelimit-remaining"] === "0" || (error.response.data?.errors ?? []).some(
+        (error2) => error2.type === "RATE_LIMITED"
+      )) {
+        const rateLimitReset = new Date(
+          ~~error.response.headers["x-ratelimit-reset"] * 1e3
+        ).getTime();
+        const retryAfter2 = Math.max(
+          // Add one second so we retry _after_ the reset time
+          // https://docs.github.com/en/rest/overview/resources-in-the-rest-api?apiVersion=2022-11-28#exceeding-the-rate-limit
+          Math.ceil((rateLimitReset - Date.now()) / 1e3) + 1,
+          0
+        );
+        const wantRetry2 = await emitter.trigger(
+          "rate-limit",
+          retryAfter2,
+          options,
+          octokit,
+          retryCount
+        );
+        return { wantRetry: wantRetry2, retryAfter: retryAfter2 };
+      }
+      return {};
+    })();
+    if (wantRetry) {
+      request.retryCount++;
+      return retryAfter * state2.retryAfterBaseValue;
+    }
+  });
+  octokit.hook.wrap("request", wrapRequest.bind(null, state));
+  return {};
+}
+throttling.VERSION = plugin_throttling_dist_bundle_VERSION;
+throttling.triggersNotification = triggersNotification;
+
+
+;// CONCATENATED MODULE: ./node_modules/mustache/mustache.mjs
+/*!
+ * mustache.js - Logic-less {{mustache}} templates with JavaScript
+ * http://github.com/janl/mustache.js
+ */
+
+var objectToString = Object.prototype.toString;
+var isArray = Array.isArray || function isArrayPolyfill (object) {
+  return objectToString.call(object) === '[object Array]';
+};
+
+function isFunction (object) {
+  return typeof object === 'function';
+}
+
+/**
+ * More correct typeof string handling array
+ * which normally returns typeof 'object'
+ */
+function typeStr (obj) {
+  return isArray(obj) ? 'array' : typeof obj;
+}
+
+function escapeRegExp (string) {
+  return string.replace(/[\-\[\]{}()*+?.,\\\^$|#\s]/g, '\\$&');
+}
+
+/**
+ * Null safe way of checking whether or not an object,
+ * including its prototype, has a given property
+ */
+function hasProperty (obj, propName) {
+  return obj != null && typeof obj === 'object' && (propName in obj);
+}
+
+/**
+ * Safe way of detecting whether or not the given thing is a primitive and
+ * whether it has the given property
+ */
+function primitiveHasOwnProperty (primitive, propName) {
+  return (
+    primitive != null
+    && typeof primitive !== 'object'
+    && primitive.hasOwnProperty
+    && primitive.hasOwnProperty(propName)
+  );
+}
+
+// Workaround for https://issues.apache.org/jira/browse/COUCHDB-577
+// See https://github.com/janl/mustache.js/issues/189
+var regExpTest = RegExp.prototype.test;
+function testRegExp (re, string) {
+  return regExpTest.call(re, string);
+}
+
+var nonSpaceRe = /\S/;
+function isWhitespace (string) {
+  return !testRegExp(nonSpaceRe, string);
+}
+
+var entityMap = {
+  '&': '&amp;',
+  '<': '&lt;',
+  '>': '&gt;',
+  '"': '&quot;',
+  "'": '&#39;',
+  '/': '&#x2F;',
+  '`': '&#x60;',
+  '=': '&#x3D;'
+};
+
+function escapeHtml (string) {
+  return String(string).replace(/[&<>"'`=\/]/g, function fromEntityMap (s) {
+    return entityMap[s];
+  });
+}
+
+var whiteRe = /\s*/;
+var spaceRe = /\s+/;
+var equalsRe = /\s*=/;
+var curlyRe = /\s*\}/;
+var tagRe = /#|\^|\/|>|\{|&|=|!/;
+
+/**
+ * Breaks up the given `template` string into a tree of tokens. If the `tags`
+ * argument is given here it must be an array with two string values: the
+ * opening and closing tags used in the template (e.g. [ "<%", "%>" ]). Of
+ * course, the default is to use mustaches (i.e. mustache.tags).
+ *
+ * A token is an array with at least 4 elements. The first element is the
+ * mustache symbol that was used inside the tag, e.g. "#" or "&". If the tag
+ * did not contain a symbol (i.e. {{myValue}}) this element is "name". For
+ * all text that appears outside a symbol this element is "text".
+ *
+ * The second element of a token is its "value". For mustache tags this is
+ * whatever else was inside the tag besides the opening symbol. For text tokens
+ * this is the text itself.
+ *
+ * The third and fourth elements of the token are the start and end indices,
+ * respectively, of the token in the original template.
+ *
+ * Tokens that are the root node of a subtree contain two more elements: 1) an
+ * array of tokens in the subtree and 2) the index in the original template at
+ * which the closing tag for that section begins.
+ *
+ * Tokens for partials also contain two more elements: 1) a string value of
+ * indendation prior to that tag and 2) the index of that tag on that line -
+ * eg a value of 2 indicates the partial is the third tag on this line.
+ */
+function parseTemplate (template, tags) {
+  if (!template)
+    return [];
+  var lineHasNonSpace = false;
+  var sections = [];     // Stack to hold section tokens
+  var tokens = [];       // Buffer to hold the tokens
+  var spaces = [];       // Indices of whitespace tokens on the current line
+  var hasTag = false;    // Is there a {{tag}} on the current line?
+  var nonSpace = false;  // Is there a non-space char on the current line?
+  var indentation = '';  // Tracks indentation for tags that use it
+  var tagIndex = 0;      // Stores a count of number of tags encountered on a line
+
+  // Strips all whitespace tokens array for the current line
+  // if there was a {{#tag}} on it and otherwise only space.
+  function stripSpace () {
+    if (hasTag && !nonSpace) {
+      while (spaces.length)
+        delete tokens[spaces.pop()];
+    } else {
+      spaces = [];
+    }
+
+    hasTag = false;
+    nonSpace = false;
+  }
+
+  var openingTagRe, closingTagRe, closingCurlyRe;
+  function compileTags (tagsToCompile) {
+    if (typeof tagsToCompile === 'string')
+      tagsToCompile = tagsToCompile.split(spaceRe, 2);
+
+    if (!isArray(tagsToCompile) || tagsToCompile.length !== 2)
+      throw new Error('Invalid tags: ' + tagsToCompile);
+
+    openingTagRe = new RegExp(escapeRegExp(tagsToCompile[0]) + '\\s*');
+    closingTagRe = new RegExp('\\s*' + escapeRegExp(tagsToCompile[1]));
+    closingCurlyRe = new RegExp('\\s*' + escapeRegExp('}' + tagsToCompile[1]));
+  }
+
+  compileTags(tags || mustache.tags);
+
+  var scanner = new Scanner(template);
+
+  var start, type, value, chr, token, openSection;
+  while (!scanner.eos()) {
+    start = scanner.pos;
+
+    // Match any text between tags.
+    value = scanner.scanUntil(openingTagRe);
+
+    if (value) {
+      for (var i = 0, valueLength = value.length; i < valueLength; ++i) {
+        chr = value.charAt(i);
+
+        if (isWhitespace(chr)) {
+          spaces.push(tokens.length);
+          indentation += chr;
+        } else {
+          nonSpace = true;
+          lineHasNonSpace = true;
+          indentation += ' ';
+        }
+
+        tokens.push([ 'text', chr, start, start + 1 ]);
+        start += 1;
+
+        // Check for whitespace on the current line.
+        if (chr === '\n') {
+          stripSpace();
+          indentation = '';
+          tagIndex = 0;
+          lineHasNonSpace = false;
+        }
+      }
+    }
+
+    // Match the opening tag.
+    if (!scanner.scan(openingTagRe))
+      break;
+
+    hasTag = true;
+
+    // Get the tag type.
+    type = scanner.scan(tagRe) || 'name';
+    scanner.scan(whiteRe);
+
+    // Get the tag value.
+    if (type === '=') {
+      value = scanner.scanUntil(equalsRe);
+      scanner.scan(equalsRe);
+      scanner.scanUntil(closingTagRe);
+    } else if (type === '{') {
+      value = scanner.scanUntil(closingCurlyRe);
+      scanner.scan(curlyRe);
+      scanner.scanUntil(closingTagRe);
+      type = '&';
+    } else {
+      value = scanner.scanUntil(closingTagRe);
+    }
+
+    // Match the closing tag.
+    if (!scanner.scan(closingTagRe))
+      throw new Error('Unclosed tag at ' + scanner.pos);
+
+    if (type == '>') {
+      token = [ type, value, start, scanner.pos, indentation, tagIndex, lineHasNonSpace ];
+    } else {
+      token = [ type, value, start, scanner.pos ];
+    }
+    tagIndex++;
+    tokens.push(token);
+
+    if (type === '#' || type === '^') {
+      sections.push(token);
+    } else if (type === '/') {
+      // Check section nesting.
+      openSection = sections.pop();
+
+      if (!openSection)
+        throw new Error('Unopened section "' + value + '" at ' + start);
+
+      if (openSection[1] !== value)
+        throw new Error('Unclosed section "' + openSection[1] + '" at ' + start);
+    } else if (type === 'name' || type === '{' || type === '&') {
+      nonSpace = true;
+    } else if (type === '=') {
+      // Set the tags for the next time around.
+      compileTags(value);
+    }
+  }
+
+  stripSpace();
+
+  // Make sure there are no open sections when we're done.
+  openSection = sections.pop();
+
+  if (openSection)
+    throw new Error('Unclosed section "' + openSection[1] + '" at ' + scanner.pos);
+
+  return nestTokens(squashTokens(tokens));
+}
+
+/**
+ * Combines the values of consecutive text tokens in the given `tokens` array
+ * to a single token.
+ */
+function squashTokens (tokens) {
+  var squashedTokens = [];
+
+  var token, lastToken;
+  for (var i = 0, numTokens = tokens.length; i < numTokens; ++i) {
+    token = tokens[i];
+
+    if (token) {
+      if (token[0] === 'text' && lastToken && lastToken[0] === 'text') {
+        lastToken[1] += token[1];
+        lastToken[3] = token[3];
+      } else {
+        squashedTokens.push(token);
+        lastToken = token;
+      }
+    }
+  }
+
+  return squashedTokens;
+}
+
+/**
+ * Forms the given array of `tokens` into a nested tree structure where
+ * tokens that represent a section have two additional items: 1) an array of
+ * all tokens that appear in that section and 2) the index in the original
+ * template that represents the end of that section.
+ */
+function nestTokens (tokens) {
+  var nestedTokens = [];
+  var collector = nestedTokens;
+  var sections = [];
+
+  var token, section;
+  for (var i = 0, numTokens = tokens.length; i < numTokens; ++i) {
+    token = tokens[i];
+
+    switch (token[0]) {
+      case '#':
+      case '^':
+        collector.push(token);
+        sections.push(token);
+        collector = token[4] = [];
+        break;
+      case '/':
+        section = sections.pop();
+        section[5] = token[2];
+        collector = sections.length > 0 ? sections[sections.length - 1][4] : nestedTokens;
+        break;
+      default:
+        collector.push(token);
+    }
+  }
+
+  return nestedTokens;
+}
+
+/**
+ * A simple string scanner that is used by the template parser to find
+ * tokens in template strings.
+ */
+function Scanner (string) {
+  this.string = string;
+  this.tail = string;
+  this.pos = 0;
+}
+
+/**
+ * Returns `true` if the tail is empty (end of string).
+ */
+Scanner.prototype.eos = function eos () {
+  return this.tail === '';
+};
+
+/**
+ * Tries to match the given regular expression at the current position.
+ * Returns the matched text if it can match, the empty string otherwise.
+ */
+Scanner.prototype.scan = function scan (re) {
+  var match = this.tail.match(re);
+
+  if (!match || match.index !== 0)
+    return '';
+
+  var string = match[0];
+
+  this.tail = this.tail.substring(string.length);
+  this.pos += string.length;
+
+  return string;
+};
+
+/**
+ * Skips all text until the given regular expression can be matched. Returns
+ * the skipped string, which is the entire tail if no match can be made.
+ */
+Scanner.prototype.scanUntil = function scanUntil (re) {
+  var index = this.tail.search(re), match;
+
+  switch (index) {
+    case -1:
+      match = this.tail;
+      this.tail = '';
+      break;
+    case 0:
+      match = '';
+      break;
+    default:
+      match = this.tail.substring(0, index);
+      this.tail = this.tail.substring(index);
+  }
+
+  this.pos += match.length;
+
+  return match;
+};
+
+/**
+ * Represents a rendering context by wrapping a view object and
+ * maintaining a reference to the parent context.
+ */
+function mustache_Context (view, parentContext) {
+  this.view = view;
+  this.cache = { '.': this.view };
+  this.parent = parentContext;
+}
+
+/**
+ * Creates a new context using the given view with this context
+ * as the parent.
+ */
+mustache_Context.prototype.push = function push (view) {
+  return new mustache_Context(view, this);
+};
+
+/**
+ * Returns the value of the given name in this context, traversing
+ * up the context hierarchy if the value is absent in this context's view.
+ */
+mustache_Context.prototype.lookup = function lookup (name) {
+  var cache = this.cache;
+
+  var value;
+  if (cache.hasOwnProperty(name)) {
+    value = cache[name];
+  } else {
+    var context = this, intermediateValue, names, index, lookupHit = false;
+
+    while (context) {
+      if (name.indexOf('.') > 0) {
+        intermediateValue = context.view;
+        names = name.split('.');
+        index = 0;
+
+        /**
+         * Using the dot notion path in `name`, we descend through the
+         * nested objects.
+         *
+         * To be certain that the lookup has been successful, we have to
+         * check if the last object in the path actually has the property
+         * we are looking for. We store the result in `lookupHit`.
+         *
+         * This is specially necessary for when the value has been set to
+         * `undefined` and we want to avoid looking up parent contexts.
+         *
+         * In the case where dot notation is used, we consider the lookup
+         * to be successful even if the last "object" in the path is
+         * not actually an object but a primitive (e.g., a string, or an
+         * integer), because it is sometimes useful to access a property
+         * of an autoboxed primitive, such as the length of a string.
+         **/
+        while (intermediateValue != null && index < names.length) {
+          if (index === names.length - 1)
+            lookupHit = (
+              hasProperty(intermediateValue, names[index])
+              || primitiveHasOwnProperty(intermediateValue, names[index])
+            );
+
+          intermediateValue = intermediateValue[names[index++]];
+        }
+      } else {
+        intermediateValue = context.view[name];
+
+        /**
+         * Only checking against `hasProperty`, which always returns `false` if
+         * `context.view` is not an object. Deliberately omitting the check
+         * against `primitiveHasOwnProperty` if dot notation is not used.
+         *
+         * Consider this example:
+         * ```
+         * Mustache.render("The length of a football field is {{#length}}{{length}}{{/length}}.", {length: "100 yards"})
+         * ```
+         *
+         * If we were to check also against `primitiveHasOwnProperty`, as we do
+         * in the dot notation case, then render call would return:
+         *
+         * "The length of a football field is 9."
+         *
+         * rather than the expected:
+         *
+         * "The length of a football field is 100 yards."
+         **/
+        lookupHit = hasProperty(context.view, name);
+      }
+
+      if (lookupHit) {
+        value = intermediateValue;
+        break;
+      }
+
+      context = context.parent;
+    }
+
+    cache[name] = value;
+  }
+
+  if (isFunction(value))
+    value = value.call(this.view);
+
+  return value;
+};
+
+/**
+ * A Writer knows how to take a stream of tokens and render them to a
+ * string, given a context. It also maintains a cache of templates to
+ * avoid the need to parse the same template twice.
+ */
+function Writer () {
+  this.templateCache = {
+    _cache: {},
+    set: function set (key, value) {
+      this._cache[key] = value;
+    },
+    get: function get (key) {
+      return this._cache[key];
+    },
+    clear: function clear () {
+      this._cache = {};
+    }
+  };
+}
+
+/**
+ * Clears all cached templates in this writer.
+ */
+Writer.prototype.clearCache = function clearCache () {
+  if (typeof this.templateCache !== 'undefined') {
+    this.templateCache.clear();
+  }
+};
+
+/**
+ * Parses and caches the given `template` according to the given `tags` or
+ * `mustache.tags` if `tags` is omitted,  and returns the array of tokens
+ * that is generated from the parse.
+ */
+Writer.prototype.parse = function parse (template, tags) {
+  var cache = this.templateCache;
+  var cacheKey = template + ':' + (tags || mustache.tags).join(':');
+  var isCacheEnabled = typeof cache !== 'undefined';
+  var tokens = isCacheEnabled ? cache.get(cacheKey) : undefined;
+
+  if (tokens == undefined) {
+    tokens = parseTemplate(template, tags);
+    isCacheEnabled && cache.set(cacheKey, tokens);
+  }
+  return tokens;
+};
+
+/**
+ * High-level method that is used to render the given `template` with
+ * the given `view`.
+ *
+ * The optional `partials` argument may be an object that contains the
+ * names and templates of partials that are used in the template. It may
+ * also be a function that is used to load partial templates on the fly
+ * that takes a single argument: the name of the partial.
+ *
+ * If the optional `config` argument is given here, then it should be an
+ * object with a `tags` attribute or an `escape` attribute or both.
+ * If an array is passed, then it will be interpreted the same way as
+ * a `tags` attribute on a `config` object.
+ *
+ * The `tags` attribute of a `config` object must be an array with two
+ * string values: the opening and closing tags used in the template (e.g.
+ * [ "<%", "%>" ]). The default is to mustache.tags.
+ *
+ * The `escape` attribute of a `config` object must be a function which
+ * accepts a string as input and outputs a safely escaped string.
+ * If an `escape` function is not provided, then an HTML-safe string
+ * escaping function is used as the default.
+ */
+Writer.prototype.render = function render (template, view, partials, config) {
+  var tags = this.getConfigTags(config);
+  var tokens = this.parse(template, tags);
+  var context = (view instanceof mustache_Context) ? view : new mustache_Context(view, undefined);
+  return this.renderTokens(tokens, context, partials, template, config);
+};
+
+/**
+ * Low-level method that renders the given array of `tokens` using
+ * the given `context` and `partials`.
+ *
+ * Note: The `originalTemplate` is only ever used to extract the portion
+ * of the original template that was contained in a higher-order section.
+ * If the template doesn't use higher-order sections, this argument may
+ * be omitted.
+ */
+Writer.prototype.renderTokens = function renderTokens (tokens, context, partials, originalTemplate, config) {
+  var buffer = '';
+
+  var token, symbol, value;
+  for (var i = 0, numTokens = tokens.length; i < numTokens; ++i) {
+    value = undefined;
+    token = tokens[i];
+    symbol = token[0];
+
+    if (symbol === '#') value = this.renderSection(token, context, partials, originalTemplate, config);
+    else if (symbol === '^') value = this.renderInverted(token, context, partials, originalTemplate, config);
+    else if (symbol === '>') value = this.renderPartial(token, context, partials, config);
+    else if (symbol === '&') value = this.unescapedValue(token, context);
+    else if (symbol === 'name') value = this.escapedValue(token, context, config);
+    else if (symbol === 'text') value = this.rawValue(token);
+
+    if (value !== undefined)
+      buffer += value;
+  }
+
+  return buffer;
+};
+
+Writer.prototype.renderSection = function renderSection (token, context, partials, originalTemplate, config) {
+  var self = this;
+  var buffer = '';
+  var value = context.lookup(token[1]);
+
+  // This function is used to render an arbitrary template
+  // in the current context by higher-order sections.
+  function subRender (template) {
+    return self.render(template, context, partials, config);
+  }
+
+  if (!value) return;
+
+  if (isArray(value)) {
+    for (var j = 0, valueLength = value.length; j < valueLength; ++j) {
+      buffer += this.renderTokens(token[4], context.push(value[j]), partials, originalTemplate, config);
+    }
+  } else if (typeof value === 'object' || typeof value === 'string' || typeof value === 'number') {
+    buffer += this.renderTokens(token[4], context.push(value), partials, originalTemplate, config);
+  } else if (isFunction(value)) {
+    if (typeof originalTemplate !== 'string')
+      throw new Error('Cannot use higher-order sections without the original template');
+
+    // Extract the portion of the original template that the section contains.
+    value = value.call(context.view, originalTemplate.slice(token[3], token[5]), subRender);
+
+    if (value != null)
+      buffer += value;
+  } else {
+    buffer += this.renderTokens(token[4], context, partials, originalTemplate, config);
+  }
+  return buffer;
+};
+
+Writer.prototype.renderInverted = function renderInverted (token, context, partials, originalTemplate, config) {
+  var value = context.lookup(token[1]);
+
+  // Use JavaScript's definition of falsy. Include empty arrays.
+  // See https://github.com/janl/mustache.js/issues/186
+  if (!value || (isArray(value) && value.length === 0))
+    return this.renderTokens(token[4], context, partials, originalTemplate, config);
+};
+
+Writer.prototype.indentPartial = function indentPartial (partial, indentation, lineHasNonSpace) {
+  var filteredIndentation = indentation.replace(/[^ \t]/g, '');
+  var partialByNl = partial.split('\n');
+  for (var i = 0; i < partialByNl.length; i++) {
+    if (partialByNl[i].length && (i > 0 || !lineHasNonSpace)) {
+      partialByNl[i] = filteredIndentation + partialByNl[i];
+    }
+  }
+  return partialByNl.join('\n');
+};
+
+Writer.prototype.renderPartial = function renderPartial (token, context, partials, config) {
+  if (!partials) return;
+  var tags = this.getConfigTags(config);
+
+  var value = isFunction(partials) ? partials(token[1]) : partials[token[1]];
+  if (value != null) {
+    var lineHasNonSpace = token[6];
+    var tagIndex = token[5];
+    var indentation = token[4];
+    var indentedValue = value;
+    if (tagIndex == 0 && indentation) {
+      indentedValue = this.indentPartial(value, indentation, lineHasNonSpace);
+    }
+    var tokens = this.parse(indentedValue, tags);
+    return this.renderTokens(tokens, context, partials, indentedValue, config);
+  }
+};
+
+Writer.prototype.unescapedValue = function unescapedValue (token, context) {
+  var value = context.lookup(token[1]);
+  if (value != null)
+    return value;
+};
+
+Writer.prototype.escapedValue = function escapedValue (token, context, config) {
+  var escape = this.getConfigEscape(config) || mustache.escape;
+  var value = context.lookup(token[1]);
+  if (value != null)
+    return (typeof value === 'number' && escape === mustache.escape) ? String(value) : escape(value);
+};
+
+Writer.prototype.rawValue = function rawValue (token) {
+  return token[1];
+};
+
+Writer.prototype.getConfigTags = function getConfigTags (config) {
+  if (isArray(config)) {
+    return config;
+  }
+  else if (config && typeof config === 'object') {
+    return config.tags;
+  }
+  else {
+    return undefined;
+  }
+};
+
+Writer.prototype.getConfigEscape = function getConfigEscape (config) {
+  if (config && typeof config === 'object' && !isArray(config)) {
+    return config.escape;
+  }
+  else {
+    return undefined;
+  }
+};
+
+var mustache = {
+  name: 'mustache.js',
+  version: '4.2.0',
+  tags: [ '{{', '}}' ],
+  clearCache: undefined,
+  escape: undefined,
+  parse: undefined,
+  render: undefined,
+  Scanner: undefined,
+  Context: undefined,
+  Writer: undefined,
+  /**
+   * Allows a user to override the default caching strategy, by providing an
+   * object with set, get and clear methods. This can also be used to disable
+   * the cache by setting it to the literal `undefined`.
+   */
+  set templateCache (cache) {
+    defaultWriter.templateCache = cache;
+  },
+  /**
+   * Gets the default or overridden caching object from the default writer.
+   */
+  get templateCache () {
+    return defaultWriter.templateCache;
+  }
+};
+
+// All high-level mustache.* functions use this writer.
+var defaultWriter = new Writer();
+
+/**
+ * Clears all cached templates in the default writer.
+ */
+mustache.clearCache = function clearCache () {
+  return defaultWriter.clearCache();
+};
+
+/**
+ * Parses and caches the given template in the default writer and returns the
+ * array of tokens it contains. Doing this ahead of time avoids the need to
+ * parse templates on the fly as they are rendered.
+ */
+mustache.parse = function parse (template, tags) {
+  return defaultWriter.parse(template, tags);
+};
+
+/**
+ * Renders the `template` with the given `view`, `partials`, and `config`
+ * using the default writer.
+ */
+mustache.render = function render (template, view, partials, config) {
+  if (typeof template !== 'string') {
+    throw new TypeError('Invalid template! Template should be a "string" ' +
+                        'but "' + typeStr(template) + '" was given as the first ' +
+                        'argument for mustache#render(template, view, partials)');
+  }
+
+  return defaultWriter.render(template, view, partials, config);
+};
+
+// Export the escaping function so that the user may override it.
+// See https://github.com/janl/mustache.js/issues/244
+mustache.escape = escapeHtml;
+
+// Export these mainly for testing, but also for advanced usage.
+mustache.Scanner = Scanner;
+mustache.Context = mustache_Context;
+mustache.Writer = Writer;
+
+/* harmony default export */ const mustache_mustache = (mustache);
+
 ;// CONCATENATED MODULE: ./node_modules/date-fns/locale/en-US/_lib/formatDistance.js
 const formatDistanceLocale = {
   lessThanXSeconds: {
@@ -40849,1002 +41845,6 @@ function compareLocalAsc(laterDate, earlierDate) {
 
 // EXTERNAL MODULE: external "node:crypto"
 var external_node_crypto_ = __nccwpck_require__(7598);
-// EXTERNAL MODULE: ./node_modules/bottleneck/light.js
-var light = __nccwpck_require__(3251);
-;// CONCATENATED MODULE: ./node_modules/@octokit/plugin-throttling/dist-bundle/index.js
-// pkg/dist-src/index.js
-
-
-// pkg/dist-src/version.js
-var plugin_throttling_dist_bundle_VERSION = "0.0.0-development";
-
-// pkg/dist-src/wrap-request.js
-var dist_bundle_noop = () => Promise.resolve();
-function wrapRequest(state, request, options) {
-  return state.retryLimiter.schedule(doRequest, state, request, options);
-}
-async function doRequest(state, request, options) {
-  const { pathname } = new URL(options.url, "http://github.test");
-  const isAuth = isAuthRequest(options.method, pathname);
-  const isWrite = !isAuth && options.method !== "GET" && options.method !== "HEAD";
-  const isSearch = options.method === "GET" && pathname.startsWith("/search/");
-  const isGraphQL = pathname.startsWith("/graphql");
-  const retryCount = ~~request.retryCount;
-  const jobOptions = retryCount > 0 ? { priority: 0, weight: 0 } : {};
-  if (state.clustering) {
-    jobOptions.expiration = 1e3 * 60;
-  }
-  if (isWrite || isGraphQL) {
-    await state.write.key(state.id).schedule(jobOptions, dist_bundle_noop);
-  }
-  if (isWrite && state.triggersNotification(pathname)) {
-    await state.notifications.key(state.id).schedule(jobOptions, dist_bundle_noop);
-  }
-  if (isSearch) {
-    await state.search.key(state.id).schedule(jobOptions, dist_bundle_noop);
-  }
-  const req = (isAuth ? state.auth : state.global).key(state.id).schedule(jobOptions, request, options);
-  if (isGraphQL) {
-    const res = await req;
-    if (res.data.errors != null && res.data.errors.some((error) => error.type === "RATE_LIMITED")) {
-      const error = Object.assign(new Error("GraphQL Rate Limit Exceeded"), {
-        response: res,
-        data: res.data
-      });
-      throw error;
-    }
-  }
-  return req;
-}
-function isAuthRequest(method, pathname) {
-  return method === "PATCH" && // https://docs.github.com/en/rest/apps/apps?apiVersion=2022-11-28#create-a-scoped-access-token
-  /^\/applications\/[^/]+\/token\/scoped$/.test(pathname) || method === "POST" && // https://docs.github.com/en/rest/apps/oauth-applications?apiVersion=2022-11-28#reset-a-token
-  (/^\/applications\/[^/]+\/token$/.test(pathname) || // https://docs.github.com/en/rest/apps/apps?apiVersion=2022-11-28#create-an-installation-access-token-for-an-app
-  /^\/app\/installations\/[^/]+\/access_tokens$/.test(pathname) || // https://docs.github.com/en/apps/oauth-apps/building-oauth-apps/authorizing-oauth-apps
-  pathname === "/login/oauth/access_token");
-}
-
-// pkg/dist-src/generated/triggers-notification-paths.js
-var triggers_notification_paths_default = [
-  "/orgs/{org}/invitations",
-  "/orgs/{org}/invitations/{invitation_id}",
-  "/orgs/{org}/teams/{team_slug}/discussions",
-  "/orgs/{org}/teams/{team_slug}/discussions/{discussion_number}/comments",
-  "/repos/{owner}/{repo}/collaborators/{username}",
-  "/repos/{owner}/{repo}/commits/{commit_sha}/comments",
-  "/repos/{owner}/{repo}/issues",
-  "/repos/{owner}/{repo}/issues/{issue_number}/comments",
-  "/repos/{owner}/{repo}/issues/{issue_number}/sub_issue",
-  "/repos/{owner}/{repo}/issues/{issue_number}/sub_issues/priority",
-  "/repos/{owner}/{repo}/pulls",
-  "/repos/{owner}/{repo}/pulls/{pull_number}/comments",
-  "/repos/{owner}/{repo}/pulls/{pull_number}/comments/{comment_id}/replies",
-  "/repos/{owner}/{repo}/pulls/{pull_number}/merge",
-  "/repos/{owner}/{repo}/pulls/{pull_number}/requested_reviewers",
-  "/repos/{owner}/{repo}/pulls/{pull_number}/reviews",
-  "/repos/{owner}/{repo}/releases",
-  "/teams/{team_id}/discussions",
-  "/teams/{team_id}/discussions/{discussion_number}/comments"
-];
-
-// pkg/dist-src/route-matcher.js
-function routeMatcher(paths) {
-  const regexes = paths.map(
-    (path) => path.split("/").map((c) => c.startsWith("{") ? "(?:.+?)" : c).join("/")
-  );
-  const regex2 = `^(?:${regexes.map((r) => `(?:${r})`).join("|")})[^/]*$`;
-  return new RegExp(regex2, "i");
-}
-
-// pkg/dist-src/index.js
-var regex = routeMatcher(triggers_notification_paths_default);
-var triggersNotification = regex.test.bind(regex);
-var groups = {};
-var createGroups = function(Bottleneck, common) {
-  groups.global = new Bottleneck.Group({
-    id: "octokit-global",
-    maxConcurrent: 10,
-    ...common
-  });
-  groups.auth = new Bottleneck.Group({
-    id: "octokit-auth",
-    maxConcurrent: 1,
-    ...common
-  });
-  groups.search = new Bottleneck.Group({
-    id: "octokit-search",
-    maxConcurrent: 1,
-    minTime: 2e3,
-    ...common
-  });
-  groups.write = new Bottleneck.Group({
-    id: "octokit-write",
-    maxConcurrent: 1,
-    minTime: 1e3,
-    ...common
-  });
-  groups.notifications = new Bottleneck.Group({
-    id: "octokit-notifications",
-    maxConcurrent: 1,
-    minTime: 3e3,
-    ...common
-  });
-};
-function throttling(octokit, octokitOptions) {
-  const {
-    enabled = true,
-    Bottleneck = light,
-    id = "no-id",
-    timeout = 1e3 * 60 * 2,
-    // Redis TTL: 2 minutes
-    connection
-  } = octokitOptions.throttle || {};
-  if (!enabled) {
-    return {};
-  }
-  const common = { timeout };
-  if (typeof connection !== "undefined") {
-    common.connection = connection;
-  }
-  if (groups.global == null) {
-    createGroups(Bottleneck, common);
-  }
-  const state = Object.assign(
-    {
-      clustering: connection != null,
-      triggersNotification,
-      fallbackSecondaryRateRetryAfter: 60,
-      retryAfterBaseValue: 1e3,
-      retryLimiter: new Bottleneck(),
-      id,
-      ...groups
-    },
-    octokitOptions.throttle
-  );
-  if (typeof state.onSecondaryRateLimit !== "function" || typeof state.onRateLimit !== "function") {
-    throw new Error(`octokit/plugin-throttling error:
-        You must pass the onSecondaryRateLimit and onRateLimit error handlers.
-        See https://octokit.github.io/rest.js/#throttling
-
-        const octokit = new Octokit({
-          throttle: {
-            onSecondaryRateLimit: (retryAfter, options) => {/* ... */},
-            onRateLimit: (retryAfter, options) => {/* ... */}
-          }
-        })
-    `);
-  }
-  const events = {};
-  const emitter = new Bottleneck.Events(events);
-  events.on("secondary-limit", state.onSecondaryRateLimit);
-  events.on("rate-limit", state.onRateLimit);
-  events.on(
-    "error",
-    (e) => octokit.log.warn("Error in throttling-plugin limit handler", e)
-  );
-  state.retryLimiter.on("failed", async function(error, info) {
-    const [state2, request, options] = info.args;
-    const { pathname } = new URL(options.url, "http://github.test");
-    const shouldRetryGraphQL = pathname.startsWith("/graphql") && error.status !== 401;
-    if (!(shouldRetryGraphQL || error.status === 403 || error.status === 429)) {
-      return;
-    }
-    const retryCount = ~~request.retryCount;
-    request.retryCount = retryCount;
-    options.request.retryCount = retryCount;
-    const { wantRetry, retryAfter = 0 } = await (async function() {
-      if (/\bsecondary rate\b/i.test(error.message)) {
-        const retryAfter2 = Number(error.response.headers["retry-after"]) || state2.fallbackSecondaryRateRetryAfter;
-        const wantRetry2 = await emitter.trigger(
-          "secondary-limit",
-          retryAfter2,
-          options,
-          octokit,
-          retryCount
-        );
-        return { wantRetry: wantRetry2, retryAfter: retryAfter2 };
-      }
-      if (error.response.headers != null && error.response.headers["x-ratelimit-remaining"] === "0" || (error.response.data?.errors ?? []).some(
-        (error2) => error2.type === "RATE_LIMITED"
-      )) {
-        const rateLimitReset = new Date(
-          ~~error.response.headers["x-ratelimit-reset"] * 1e3
-        ).getTime();
-        const retryAfter2 = Math.max(
-          // Add one second so we retry _after_ the reset time
-          // https://docs.github.com/en/rest/overview/resources-in-the-rest-api?apiVersion=2022-11-28#exceeding-the-rate-limit
-          Math.ceil((rateLimitReset - Date.now()) / 1e3) + 1,
-          0
-        );
-        const wantRetry2 = await emitter.trigger(
-          "rate-limit",
-          retryAfter2,
-          options,
-          octokit,
-          retryCount
-        );
-        return { wantRetry: wantRetry2, retryAfter: retryAfter2 };
-      }
-      return {};
-    })();
-    if (wantRetry) {
-      request.retryCount++;
-      return retryAfter * state2.retryAfterBaseValue;
-    }
-  });
-  octokit.hook.wrap("request", wrapRequest.bind(null, state));
-  return {};
-}
-throttling.VERSION = plugin_throttling_dist_bundle_VERSION;
-throttling.triggersNotification = triggersNotification;
-
-
-;// CONCATENATED MODULE: ./node_modules/mustache/mustache.mjs
-/*!
- * mustache.js - Logic-less {{mustache}} templates with JavaScript
- * http://github.com/janl/mustache.js
- */
-
-var objectToString = Object.prototype.toString;
-var isArray = Array.isArray || function isArrayPolyfill (object) {
-  return objectToString.call(object) === '[object Array]';
-};
-
-function isFunction (object) {
-  return typeof object === 'function';
-}
-
-/**
- * More correct typeof string handling array
- * which normally returns typeof 'object'
- */
-function typeStr (obj) {
-  return isArray(obj) ? 'array' : typeof obj;
-}
-
-function escapeRegExp (string) {
-  return string.replace(/[\-\[\]{}()*+?.,\\\^$|#\s]/g, '\\$&');
-}
-
-/**
- * Null safe way of checking whether or not an object,
- * including its prototype, has a given property
- */
-function hasProperty (obj, propName) {
-  return obj != null && typeof obj === 'object' && (propName in obj);
-}
-
-/**
- * Safe way of detecting whether or not the given thing is a primitive and
- * whether it has the given property
- */
-function primitiveHasOwnProperty (primitive, propName) {
-  return (
-    primitive != null
-    && typeof primitive !== 'object'
-    && primitive.hasOwnProperty
-    && primitive.hasOwnProperty(propName)
-  );
-}
-
-// Workaround for https://issues.apache.org/jira/browse/COUCHDB-577
-// See https://github.com/janl/mustache.js/issues/189
-var regExpTest = RegExp.prototype.test;
-function testRegExp (re, string) {
-  return regExpTest.call(re, string);
-}
-
-var nonSpaceRe = /\S/;
-function isWhitespace (string) {
-  return !testRegExp(nonSpaceRe, string);
-}
-
-var entityMap = {
-  '&': '&amp;',
-  '<': '&lt;',
-  '>': '&gt;',
-  '"': '&quot;',
-  "'": '&#39;',
-  '/': '&#x2F;',
-  '`': '&#x60;',
-  '=': '&#x3D;'
-};
-
-function escapeHtml (string) {
-  return String(string).replace(/[&<>"'`=\/]/g, function fromEntityMap (s) {
-    return entityMap[s];
-  });
-}
-
-var whiteRe = /\s*/;
-var spaceRe = /\s+/;
-var equalsRe = /\s*=/;
-var curlyRe = /\s*\}/;
-var tagRe = /#|\^|\/|>|\{|&|=|!/;
-
-/**
- * Breaks up the given `template` string into a tree of tokens. If the `tags`
- * argument is given here it must be an array with two string values: the
- * opening and closing tags used in the template (e.g. [ "<%", "%>" ]). Of
- * course, the default is to use mustaches (i.e. mustache.tags).
- *
- * A token is an array with at least 4 elements. The first element is the
- * mustache symbol that was used inside the tag, e.g. "#" or "&". If the tag
- * did not contain a symbol (i.e. {{myValue}}) this element is "name". For
- * all text that appears outside a symbol this element is "text".
- *
- * The second element of a token is its "value". For mustache tags this is
- * whatever else was inside the tag besides the opening symbol. For text tokens
- * this is the text itself.
- *
- * The third and fourth elements of the token are the start and end indices,
- * respectively, of the token in the original template.
- *
- * Tokens that are the root node of a subtree contain two more elements: 1) an
- * array of tokens in the subtree and 2) the index in the original template at
- * which the closing tag for that section begins.
- *
- * Tokens for partials also contain two more elements: 1) a string value of
- * indendation prior to that tag and 2) the index of that tag on that line -
- * eg a value of 2 indicates the partial is the third tag on this line.
- */
-function parseTemplate (template, tags) {
-  if (!template)
-    return [];
-  var lineHasNonSpace = false;
-  var sections = [];     // Stack to hold section tokens
-  var tokens = [];       // Buffer to hold the tokens
-  var spaces = [];       // Indices of whitespace tokens on the current line
-  var hasTag = false;    // Is there a {{tag}} on the current line?
-  var nonSpace = false;  // Is there a non-space char on the current line?
-  var indentation = '';  // Tracks indentation for tags that use it
-  var tagIndex = 0;      // Stores a count of number of tags encountered on a line
-
-  // Strips all whitespace tokens array for the current line
-  // if there was a {{#tag}} on it and otherwise only space.
-  function stripSpace () {
-    if (hasTag && !nonSpace) {
-      while (spaces.length)
-        delete tokens[spaces.pop()];
-    } else {
-      spaces = [];
-    }
-
-    hasTag = false;
-    nonSpace = false;
-  }
-
-  var openingTagRe, closingTagRe, closingCurlyRe;
-  function compileTags (tagsToCompile) {
-    if (typeof tagsToCompile === 'string')
-      tagsToCompile = tagsToCompile.split(spaceRe, 2);
-
-    if (!isArray(tagsToCompile) || tagsToCompile.length !== 2)
-      throw new Error('Invalid tags: ' + tagsToCompile);
-
-    openingTagRe = new RegExp(escapeRegExp(tagsToCompile[0]) + '\\s*');
-    closingTagRe = new RegExp('\\s*' + escapeRegExp(tagsToCompile[1]));
-    closingCurlyRe = new RegExp('\\s*' + escapeRegExp('}' + tagsToCompile[1]));
-  }
-
-  compileTags(tags || mustache.tags);
-
-  var scanner = new Scanner(template);
-
-  var start, type, value, chr, token, openSection;
-  while (!scanner.eos()) {
-    start = scanner.pos;
-
-    // Match any text between tags.
-    value = scanner.scanUntil(openingTagRe);
-
-    if (value) {
-      for (var i = 0, valueLength = value.length; i < valueLength; ++i) {
-        chr = value.charAt(i);
-
-        if (isWhitespace(chr)) {
-          spaces.push(tokens.length);
-          indentation += chr;
-        } else {
-          nonSpace = true;
-          lineHasNonSpace = true;
-          indentation += ' ';
-        }
-
-        tokens.push([ 'text', chr, start, start + 1 ]);
-        start += 1;
-
-        // Check for whitespace on the current line.
-        if (chr === '\n') {
-          stripSpace();
-          indentation = '';
-          tagIndex = 0;
-          lineHasNonSpace = false;
-        }
-      }
-    }
-
-    // Match the opening tag.
-    if (!scanner.scan(openingTagRe))
-      break;
-
-    hasTag = true;
-
-    // Get the tag type.
-    type = scanner.scan(tagRe) || 'name';
-    scanner.scan(whiteRe);
-
-    // Get the tag value.
-    if (type === '=') {
-      value = scanner.scanUntil(equalsRe);
-      scanner.scan(equalsRe);
-      scanner.scanUntil(closingTagRe);
-    } else if (type === '{') {
-      value = scanner.scanUntil(closingCurlyRe);
-      scanner.scan(curlyRe);
-      scanner.scanUntil(closingTagRe);
-      type = '&';
-    } else {
-      value = scanner.scanUntil(closingTagRe);
-    }
-
-    // Match the closing tag.
-    if (!scanner.scan(closingTagRe))
-      throw new Error('Unclosed tag at ' + scanner.pos);
-
-    if (type == '>') {
-      token = [ type, value, start, scanner.pos, indentation, tagIndex, lineHasNonSpace ];
-    } else {
-      token = [ type, value, start, scanner.pos ];
-    }
-    tagIndex++;
-    tokens.push(token);
-
-    if (type === '#' || type === '^') {
-      sections.push(token);
-    } else if (type === '/') {
-      // Check section nesting.
-      openSection = sections.pop();
-
-      if (!openSection)
-        throw new Error('Unopened section "' + value + '" at ' + start);
-
-      if (openSection[1] !== value)
-        throw new Error('Unclosed section "' + openSection[1] + '" at ' + start);
-    } else if (type === 'name' || type === '{' || type === '&') {
-      nonSpace = true;
-    } else if (type === '=') {
-      // Set the tags for the next time around.
-      compileTags(value);
-    }
-  }
-
-  stripSpace();
-
-  // Make sure there are no open sections when we're done.
-  openSection = sections.pop();
-
-  if (openSection)
-    throw new Error('Unclosed section "' + openSection[1] + '" at ' + scanner.pos);
-
-  return nestTokens(squashTokens(tokens));
-}
-
-/**
- * Combines the values of consecutive text tokens in the given `tokens` array
- * to a single token.
- */
-function squashTokens (tokens) {
-  var squashedTokens = [];
-
-  var token, lastToken;
-  for (var i = 0, numTokens = tokens.length; i < numTokens; ++i) {
-    token = tokens[i];
-
-    if (token) {
-      if (token[0] === 'text' && lastToken && lastToken[0] === 'text') {
-        lastToken[1] += token[1];
-        lastToken[3] = token[3];
-      } else {
-        squashedTokens.push(token);
-        lastToken = token;
-      }
-    }
-  }
-
-  return squashedTokens;
-}
-
-/**
- * Forms the given array of `tokens` into a nested tree structure where
- * tokens that represent a section have two additional items: 1) an array of
- * all tokens that appear in that section and 2) the index in the original
- * template that represents the end of that section.
- */
-function nestTokens (tokens) {
-  var nestedTokens = [];
-  var collector = nestedTokens;
-  var sections = [];
-
-  var token, section;
-  for (var i = 0, numTokens = tokens.length; i < numTokens; ++i) {
-    token = tokens[i];
-
-    switch (token[0]) {
-      case '#':
-      case '^':
-        collector.push(token);
-        sections.push(token);
-        collector = token[4] = [];
-        break;
-      case '/':
-        section = sections.pop();
-        section[5] = token[2];
-        collector = sections.length > 0 ? sections[sections.length - 1][4] : nestedTokens;
-        break;
-      default:
-        collector.push(token);
-    }
-  }
-
-  return nestedTokens;
-}
-
-/**
- * A simple string scanner that is used by the template parser to find
- * tokens in template strings.
- */
-function Scanner (string) {
-  this.string = string;
-  this.tail = string;
-  this.pos = 0;
-}
-
-/**
- * Returns `true` if the tail is empty (end of string).
- */
-Scanner.prototype.eos = function eos () {
-  return this.tail === '';
-};
-
-/**
- * Tries to match the given regular expression at the current position.
- * Returns the matched text if it can match, the empty string otherwise.
- */
-Scanner.prototype.scan = function scan (re) {
-  var match = this.tail.match(re);
-
-  if (!match || match.index !== 0)
-    return '';
-
-  var string = match[0];
-
-  this.tail = this.tail.substring(string.length);
-  this.pos += string.length;
-
-  return string;
-};
-
-/**
- * Skips all text until the given regular expression can be matched. Returns
- * the skipped string, which is the entire tail if no match can be made.
- */
-Scanner.prototype.scanUntil = function scanUntil (re) {
-  var index = this.tail.search(re), match;
-
-  switch (index) {
-    case -1:
-      match = this.tail;
-      this.tail = '';
-      break;
-    case 0:
-      match = '';
-      break;
-    default:
-      match = this.tail.substring(0, index);
-      this.tail = this.tail.substring(index);
-  }
-
-  this.pos += match.length;
-
-  return match;
-};
-
-/**
- * Represents a rendering context by wrapping a view object and
- * maintaining a reference to the parent context.
- */
-function mustache_Context (view, parentContext) {
-  this.view = view;
-  this.cache = { '.': this.view };
-  this.parent = parentContext;
-}
-
-/**
- * Creates a new context using the given view with this context
- * as the parent.
- */
-mustache_Context.prototype.push = function push (view) {
-  return new mustache_Context(view, this);
-};
-
-/**
- * Returns the value of the given name in this context, traversing
- * up the context hierarchy if the value is absent in this context's view.
- */
-mustache_Context.prototype.lookup = function lookup (name) {
-  var cache = this.cache;
-
-  var value;
-  if (cache.hasOwnProperty(name)) {
-    value = cache[name];
-  } else {
-    var context = this, intermediateValue, names, index, lookupHit = false;
-
-    while (context) {
-      if (name.indexOf('.') > 0) {
-        intermediateValue = context.view;
-        names = name.split('.');
-        index = 0;
-
-        /**
-         * Using the dot notion path in `name`, we descend through the
-         * nested objects.
-         *
-         * To be certain that the lookup has been successful, we have to
-         * check if the last object in the path actually has the property
-         * we are looking for. We store the result in `lookupHit`.
-         *
-         * This is specially necessary for when the value has been set to
-         * `undefined` and we want to avoid looking up parent contexts.
-         *
-         * In the case where dot notation is used, we consider the lookup
-         * to be successful even if the last "object" in the path is
-         * not actually an object but a primitive (e.g., a string, or an
-         * integer), because it is sometimes useful to access a property
-         * of an autoboxed primitive, such as the length of a string.
-         **/
-        while (intermediateValue != null && index < names.length) {
-          if (index === names.length - 1)
-            lookupHit = (
-              hasProperty(intermediateValue, names[index])
-              || primitiveHasOwnProperty(intermediateValue, names[index])
-            );
-
-          intermediateValue = intermediateValue[names[index++]];
-        }
-      } else {
-        intermediateValue = context.view[name];
-
-        /**
-         * Only checking against `hasProperty`, which always returns `false` if
-         * `context.view` is not an object. Deliberately omitting the check
-         * against `primitiveHasOwnProperty` if dot notation is not used.
-         *
-         * Consider this example:
-         * ```
-         * Mustache.render("The length of a football field is {{#length}}{{length}}{{/length}}.", {length: "100 yards"})
-         * ```
-         *
-         * If we were to check also against `primitiveHasOwnProperty`, as we do
-         * in the dot notation case, then render call would return:
-         *
-         * "The length of a football field is 9."
-         *
-         * rather than the expected:
-         *
-         * "The length of a football field is 100 yards."
-         **/
-        lookupHit = hasProperty(context.view, name);
-      }
-
-      if (lookupHit) {
-        value = intermediateValue;
-        break;
-      }
-
-      context = context.parent;
-    }
-
-    cache[name] = value;
-  }
-
-  if (isFunction(value))
-    value = value.call(this.view);
-
-  return value;
-};
-
-/**
- * A Writer knows how to take a stream of tokens and render them to a
- * string, given a context. It also maintains a cache of templates to
- * avoid the need to parse the same template twice.
- */
-function Writer () {
-  this.templateCache = {
-    _cache: {},
-    set: function set (key, value) {
-      this._cache[key] = value;
-    },
-    get: function get (key) {
-      return this._cache[key];
-    },
-    clear: function clear () {
-      this._cache = {};
-    }
-  };
-}
-
-/**
- * Clears all cached templates in this writer.
- */
-Writer.prototype.clearCache = function clearCache () {
-  if (typeof this.templateCache !== 'undefined') {
-    this.templateCache.clear();
-  }
-};
-
-/**
- * Parses and caches the given `template` according to the given `tags` or
- * `mustache.tags` if `tags` is omitted,  and returns the array of tokens
- * that is generated from the parse.
- */
-Writer.prototype.parse = function parse (template, tags) {
-  var cache = this.templateCache;
-  var cacheKey = template + ':' + (tags || mustache.tags).join(':');
-  var isCacheEnabled = typeof cache !== 'undefined';
-  var tokens = isCacheEnabled ? cache.get(cacheKey) : undefined;
-
-  if (tokens == undefined) {
-    tokens = parseTemplate(template, tags);
-    isCacheEnabled && cache.set(cacheKey, tokens);
-  }
-  return tokens;
-};
-
-/**
- * High-level method that is used to render the given `template` with
- * the given `view`.
- *
- * The optional `partials` argument may be an object that contains the
- * names and templates of partials that are used in the template. It may
- * also be a function that is used to load partial templates on the fly
- * that takes a single argument: the name of the partial.
- *
- * If the optional `config` argument is given here, then it should be an
- * object with a `tags` attribute or an `escape` attribute or both.
- * If an array is passed, then it will be interpreted the same way as
- * a `tags` attribute on a `config` object.
- *
- * The `tags` attribute of a `config` object must be an array with two
- * string values: the opening and closing tags used in the template (e.g.
- * [ "<%", "%>" ]). The default is to mustache.tags.
- *
- * The `escape` attribute of a `config` object must be a function which
- * accepts a string as input and outputs a safely escaped string.
- * If an `escape` function is not provided, then an HTML-safe string
- * escaping function is used as the default.
- */
-Writer.prototype.render = function render (template, view, partials, config) {
-  var tags = this.getConfigTags(config);
-  var tokens = this.parse(template, tags);
-  var context = (view instanceof mustache_Context) ? view : new mustache_Context(view, undefined);
-  return this.renderTokens(tokens, context, partials, template, config);
-};
-
-/**
- * Low-level method that renders the given array of `tokens` using
- * the given `context` and `partials`.
- *
- * Note: The `originalTemplate` is only ever used to extract the portion
- * of the original template that was contained in a higher-order section.
- * If the template doesn't use higher-order sections, this argument may
- * be omitted.
- */
-Writer.prototype.renderTokens = function renderTokens (tokens, context, partials, originalTemplate, config) {
-  var buffer = '';
-
-  var token, symbol, value;
-  for (var i = 0, numTokens = tokens.length; i < numTokens; ++i) {
-    value = undefined;
-    token = tokens[i];
-    symbol = token[0];
-
-    if (symbol === '#') value = this.renderSection(token, context, partials, originalTemplate, config);
-    else if (symbol === '^') value = this.renderInverted(token, context, partials, originalTemplate, config);
-    else if (symbol === '>') value = this.renderPartial(token, context, partials, config);
-    else if (symbol === '&') value = this.unescapedValue(token, context);
-    else if (symbol === 'name') value = this.escapedValue(token, context, config);
-    else if (symbol === 'text') value = this.rawValue(token);
-
-    if (value !== undefined)
-      buffer += value;
-  }
-
-  return buffer;
-};
-
-Writer.prototype.renderSection = function renderSection (token, context, partials, originalTemplate, config) {
-  var self = this;
-  var buffer = '';
-  var value = context.lookup(token[1]);
-
-  // This function is used to render an arbitrary template
-  // in the current context by higher-order sections.
-  function subRender (template) {
-    return self.render(template, context, partials, config);
-  }
-
-  if (!value) return;
-
-  if (isArray(value)) {
-    for (var j = 0, valueLength = value.length; j < valueLength; ++j) {
-      buffer += this.renderTokens(token[4], context.push(value[j]), partials, originalTemplate, config);
-    }
-  } else if (typeof value === 'object' || typeof value === 'string' || typeof value === 'number') {
-    buffer += this.renderTokens(token[4], context.push(value), partials, originalTemplate, config);
-  } else if (isFunction(value)) {
-    if (typeof originalTemplate !== 'string')
-      throw new Error('Cannot use higher-order sections without the original template');
-
-    // Extract the portion of the original template that the section contains.
-    value = value.call(context.view, originalTemplate.slice(token[3], token[5]), subRender);
-
-    if (value != null)
-      buffer += value;
-  } else {
-    buffer += this.renderTokens(token[4], context, partials, originalTemplate, config);
-  }
-  return buffer;
-};
-
-Writer.prototype.renderInverted = function renderInverted (token, context, partials, originalTemplate, config) {
-  var value = context.lookup(token[1]);
-
-  // Use JavaScript's definition of falsy. Include empty arrays.
-  // See https://github.com/janl/mustache.js/issues/186
-  if (!value || (isArray(value) && value.length === 0))
-    return this.renderTokens(token[4], context, partials, originalTemplate, config);
-};
-
-Writer.prototype.indentPartial = function indentPartial (partial, indentation, lineHasNonSpace) {
-  var filteredIndentation = indentation.replace(/[^ \t]/g, '');
-  var partialByNl = partial.split('\n');
-  for (var i = 0; i < partialByNl.length; i++) {
-    if (partialByNl[i].length && (i > 0 || !lineHasNonSpace)) {
-      partialByNl[i] = filteredIndentation + partialByNl[i];
-    }
-  }
-  return partialByNl.join('\n');
-};
-
-Writer.prototype.renderPartial = function renderPartial (token, context, partials, config) {
-  if (!partials) return;
-  var tags = this.getConfigTags(config);
-
-  var value = isFunction(partials) ? partials(token[1]) : partials[token[1]];
-  if (value != null) {
-    var lineHasNonSpace = token[6];
-    var tagIndex = token[5];
-    var indentation = token[4];
-    var indentedValue = value;
-    if (tagIndex == 0 && indentation) {
-      indentedValue = this.indentPartial(value, indentation, lineHasNonSpace);
-    }
-    var tokens = this.parse(indentedValue, tags);
-    return this.renderTokens(tokens, context, partials, indentedValue, config);
-  }
-};
-
-Writer.prototype.unescapedValue = function unescapedValue (token, context) {
-  var value = context.lookup(token[1]);
-  if (value != null)
-    return value;
-};
-
-Writer.prototype.escapedValue = function escapedValue (token, context, config) {
-  var escape = this.getConfigEscape(config) || mustache.escape;
-  var value = context.lookup(token[1]);
-  if (value != null)
-    return (typeof value === 'number' && escape === mustache.escape) ? String(value) : escape(value);
-};
-
-Writer.prototype.rawValue = function rawValue (token) {
-  return token[1];
-};
-
-Writer.prototype.getConfigTags = function getConfigTags (config) {
-  if (isArray(config)) {
-    return config;
-  }
-  else if (config && typeof config === 'object') {
-    return config.tags;
-  }
-  else {
-    return undefined;
-  }
-};
-
-Writer.prototype.getConfigEscape = function getConfigEscape (config) {
-  if (config && typeof config === 'object' && !isArray(config)) {
-    return config.escape;
-  }
-  else {
-    return undefined;
-  }
-};
-
-var mustache = {
-  name: 'mustache.js',
-  version: '4.2.0',
-  tags: [ '{{', '}}' ],
-  clearCache: undefined,
-  escape: undefined,
-  parse: undefined,
-  render: undefined,
-  Scanner: undefined,
-  Context: undefined,
-  Writer: undefined,
-  /**
-   * Allows a user to override the default caching strategy, by providing an
-   * object with set, get and clear methods. This can also be used to disable
-   * the cache by setting it to the literal `undefined`.
-   */
-  set templateCache (cache) {
-    defaultWriter.templateCache = cache;
-  },
-  /**
-   * Gets the default or overridden caching object from the default writer.
-   */
-  get templateCache () {
-    return defaultWriter.templateCache;
-  }
-};
-
-// All high-level mustache.* functions use this writer.
-var defaultWriter = new Writer();
-
-/**
- * Clears all cached templates in the default writer.
- */
-mustache.clearCache = function clearCache () {
-  return defaultWriter.clearCache();
-};
-
-/**
- * Parses and caches the given template in the default writer and returns the
- * array of tokens it contains. Doing this ahead of time avoids the need to
- * parse templates on the fly as they are rendered.
- */
-mustache.parse = function parse (template, tags) {
-  return defaultWriter.parse(template, tags);
-};
-
-/**
- * Renders the `template` with the given `view`, `partials`, and `config`
- * using the default writer.
- */
-mustache.render = function render (template, view, partials, config) {
-  if (typeof template !== 'string') {
-    throw new TypeError('Invalid template! Template should be a "string" ' +
-                        'but "' + typeStr(template) + '" was given as the first ' +
-                        'argument for mustache#render(template, view, partials)');
-  }
-
-  return defaultWriter.render(template, view, partials, config);
-};
-
-// Export the escaping function so that the user may override it.
-// See https://github.com/janl/mustache.js/issues/244
-mustache.escape = escapeHtml;
-
-// Export these mainly for testing, but also for advanced usage.
-mustache.Scanner = Scanner;
-mustache.Context = mustache_Context;
-mustache.Writer = Writer;
-
-/* harmony default export */ const mustache_mustache = (mustache);
-
 ;// CONCATENATED MODULE: ./dist/index.mjs
 
 
@@ -41853,6 +41853,568 @@ mustache.Writer = Writer;
 
 
 
+//#region core/config.ts
+let cachedConfig = null;
+function getConfig() {
+	if (cachedConfig) return cachedConfig;
+	cachedConfig = loadConfig();
+	return cachedConfig;
+}
+/**
+* Helper function to get input with backward compatibility for deprecated names
+* Checks new name first, then falls back to deprecated name with a warning
+*/
+function getInputWithDeprecation(newName, deprecatedName) {
+	const newValue = getInput(newName);
+	const deprecatedValue = getInput(deprecatedName);
+	if (deprecatedValue && !newValue) {
+		warning(`⚠️ The input '${deprecatedName}' is deprecated and will be removed in a future version. Please use '${newName}' instead.`);
+		return deprecatedValue;
+	}
+	return newValue;
+}
+function loadConfig() {
+	const githubToken = getInput("github_token");
+	if (!githubToken) throw new Error("Missing required input: github_token");
+	const discordButtonsEnabled = getInput("discord_buttons_enabled") === "true";
+	const maintainersInput = getInput("maintainers");
+	const maxAssignmentsInput = getInput("max_assignments") || "3";
+	const maxOverallLabelsInput = getInput("max_overall_assignment_labels");
+	const reminderDaysInput = getInput("reminder_days");
+	let reminderDays = "auto";
+	if (reminderDaysInput !== "auto") {
+		const parsed = Number.parseInt(reminderDaysInput, 10);
+		reminderDays = Number.isNaN(parsed) ? "auto" : parsed;
+	}
+	return {
+		githubToken,
+		selfAssignCmd: getInput("self_assign_cmd"),
+		selfUnassignCmd: getInput("self_unassign_cmd"),
+		assignUserCmd: getInput("assign_user_cmd"),
+		unassignUserCmd: getInput("unassign_user_cmd"),
+		assignedLabel: getInput("assigned_label"),
+		requiredLabel: getInput("required_label"),
+		pinLabel: getInput("pin_label"),
+		staleAssignmentLabel: getInput("stale_assignment_label"),
+		daysUntilUnassign: Number(getInput("days_until_unassign")) || 14,
+		maintainers: maintainersInput ? maintainersInput.split(",").map((m) => m.trim()).filter(Boolean) : [],
+		enableAutoSuggestion: getBooleanInput("enable_auto_suggestion"),
+		requireApproval: getBooleanInput("require_approval") || discordButtonsEnabled,
+		discordWebhookUrl: getInput("discord_webhook_url"),
+		discordButtonsEnabled,
+		discordBotToken: getInput("discord_bot_token"),
+		discordChannelId: getInput("discord_channel_id"),
+		discordButtonSecret: getInput("discord_button_secret"),
+		discordHandlerUrl: getInput("discord_handler_url"),
+		allowSelfAssignAuthor: getInput("allow_self_assign_author") !== "false",
+		blockAssignment: getInput("block_assignment") === "true",
+		maxAssignments: maxAssignmentsInput === "unlimited" ? Number.POSITIVE_INFINITY : Number.parseInt(maxAssignmentsInput, 10),
+		maxOverallAssignmentLabels: maxOverallLabelsInput ? maxOverallLabelsInput.split(",").map((l) => l.trim()).filter(Boolean) : [],
+		maxOverallAssignmentCount: Number.parseInt(getInput("max_overall_assignment_count") || "0", 10),
+		enableReminder: getInput("enable_reminder") === "true",
+		reminderDays,
+		assignmentCommentOnEvent: getInput("assignment_comment_on_event") === "true",
+		assignedText: getInputWithDeprecation("assigned_text", "assigned_comment"),
+		assignedNewcomerText: getInputWithDeprecation("assigned_newcomer_text", "assigned_comment_newcomer"),
+		unassignedText: getInputWithDeprecation("unassigned_text", "unassigned_comment"),
+		selfUnassignedText: getInputWithDeprecation("self_unassigned_text", "unassigned_comment") || getInputWithDeprecation("unassigned_text", "unassigned_comment"),
+		alreadyAssignedText: getInputWithDeprecation("already_assigned_text", "already_assigned_comment"),
+		alreadyAssignedPinnedText: getInputWithDeprecation("already_assigned_pinned_text", "already_assigned_comment_pinned"),
+		assignmentSuggestionText: getInputWithDeprecation("assignment_suggestion_text", "assignment_suggestion_comment"),
+		blockAssignmentText: getInputWithDeprecation("block_assignment_text", "block_assignment_comment"),
+		reminderText: getInputWithDeprecation("reminder_text", "reminder_comment"),
+		maxAssignmentsText: getInputWithDeprecation("max_assignments_text", "max_assignments_message"),
+		maxOverallAssignmentText: getInputWithDeprecation("max_overall_assignment_text", "max_overall_assignment_message"),
+		selfAssignAuthorBlockedText: getInputWithDeprecation("self_assign_author_blocked_text", "self_assign_author_blocked_comment"),
+		ignoredUsers: getInput("ignored_users") ? getInput("ignored_users").split(",").map((u) => u.trim()).filter(Boolean) : [],
+		ignoredText: getInputWithDeprecation("ignored_text", "ignored_message"),
+		closedIssueAssignmentText: getInputWithDeprecation("closed_issue_assignment_text", "closed_issue_assignment_comment")
+	};
+}
+//#endregion
+//#region core/octokit-client.ts
+const ThrottledOctokit = Octokit.plugin(throttling);
+function createOctokitClient(token) {
+	return new ThrottledOctokit({
+		auth: token,
+		throttle: {
+			onRateLimit: (retryAfter, options, _octokit, retryCount) => {
+				warning(`Request quota exhausted for request ${options.method} ${options.url}`);
+				if (retryCount < 1) {
+					warning(`Retrying after ${retryAfter} seconds!`);
+					return true;
+				}
+				return false;
+			},
+			onSecondaryRateLimit: (retryAfter, options, _octokit, retryCount) => {
+				warning(`SecondaryRateLimit detected for request ${options.method} ${options.url}`);
+				if (retryCount < 2) {
+					warning(`Secondary rate limit hit. Retrying after ${retryAfter} seconds!`);
+					return true;
+				}
+				return false;
+			}
+		}
+	});
+}
+//#endregion
+//#region services/assignment/assignment-validator.ts
+var AssignmentValidator = class {
+	constructor(issueService, config) {
+		this.issueService = issueService;
+		this.config = config;
+	}
+	/**
+	* Check if an issue is already assigned
+	*/
+	isAlreadyAssigned(issue) {
+		return !!(issue.assignee || (issue.assignees?.length ?? 0) > 0);
+	}
+	/**
+	* Check if the issue has a pin label (exempt from unassignment)
+	*/
+	isIssuePinned(issue) {
+		const { pinLabel } = this.config;
+		return issue.labels?.some((label) => {
+			return (typeof label === "string" ? label : label.name) === pinLabel;
+		}) ?? false;
+	}
+	/**
+	* Check if issue has the required label (if configured)
+	*/
+	hasRequiredLabel(issue) {
+		const { requiredLabel } = this.config;
+		if (!requiredLabel) return { valid: true };
+		const hasLabel = issue.labels?.some((label) => {
+			return (typeof label === "string" ? label : label.name) === requiredLabel;
+		});
+		return {
+			valid: !!hasLabel,
+			reason: hasLabel ? void 0 : `Missing required label: "${requiredLabel}" not found in issue #${issue.number}`
+		};
+	}
+	/**
+	* Check if a user can self-assign their own issue
+	*/
+	canSelfAssignOwnIssue(issue, commenterLogin) {
+		const { allowSelfAssignAuthor } = this.config;
+		if (allowSelfAssignAuthor) return { valid: true };
+		const isAuthor = issue.user?.login === commenterLogin;
+		return {
+			valid: !isAuthor,
+			reason: isAuthor ? `User @${commenterLogin} cannot self-assign their own issue #${issue.number}` : void 0
+		};
+	}
+	/**
+	* Generate hidden HTML comment marker for unassignment tracking
+	* This survives template customizations and is machine-readable
+	*/
+	getUnassignMarker(username) {
+		return `<!-- unassigned:${username} -->`;
+	}
+	/**
+	* Check if user was previously unassigned and is blocked from reassignment
+	*/
+	async wasBlockedFromReassignment(issueNumber, username) {
+		const { blockAssignment, unassignUserCmd, unassignedText } = this.config;
+		if (!blockAssignment) return { valid: true };
+		const comments = await this.issueService.getComments(issueNumber);
+		const marker = this.getUnassignMarker(username);
+		const wasUnassigned = comments.some((comment) => {
+			const hasMarker = comment.body?.includes(marker);
+			const hasManualUnassign = comment.body?.includes(`${unassignUserCmd} @${username}`);
+			const hasRenderedComment = comment.body?.includes(mustache_mustache.render(unassignedText, { handle: username }));
+			return hasMarker || hasManualUnassign || hasRenderedComment;
+		});
+		return {
+			valid: !wasUnassigned,
+			reason: wasUnassigned ? `User @${username} was previously unassigned from issue #${issueNumber}` : void 0
+		};
+	}
+	/**
+	* Get the unassign comment body with hidden marker for tracking
+	*/
+	getUnassignCommentBody(template, data) {
+		const marker = this.getUnassignMarker(data.handle);
+		return `${mustache_mustache.render(template, data)}\n${marker}`;
+	}
+	/**
+	* Check if user has reached max assignment count
+	*/
+	async hasReachedMaxAssignments(username) {
+		const { maxAssignments } = this.config;
+		if (maxAssignments === Number.POSITIVE_INFINITY) return { valid: true };
+		const count = await this.issueService.getAssignmentCount(username);
+		return {
+			valid: count < maxAssignments,
+			reason: count >= maxAssignments ? `User @${username} has reached the maximum number of assignments (${maxAssignments})` : void 0
+		};
+	}
+	/**
+	* Check if user has reached per-label assignment limits
+	*/
+	async hasReachedLabelLimit(username, issueLabels) {
+		const { maxOverallAssignmentLabels, maxOverallAssignmentCount } = this.config;
+		if (maxOverallAssignmentLabels.length === 0 || maxOverallAssignmentCount <= 0) return { valid: true };
+		const matchingLabels = issueLabels.map((l) => typeof l === "string" ? l : l.name ?? "").filter((label) => maxOverallAssignmentLabels.includes(label));
+		if (matchingLabels.length === 0) return { valid: true };
+		const labelCounts = await this.issueService.getAssignmentCountPerLabel(username, maxOverallAssignmentLabels);
+		for (const label of matchingLabels) {
+			const count = labelCounts.get(label) ?? 0;
+			if (count >= maxOverallAssignmentCount) return {
+				valid: false,
+				reason: `User @${username} has reached the assignment limit for label "${label}" (${count}/${maxOverallAssignmentCount})`
+			};
+		}
+		return { valid: true };
+	}
+	/**
+	* Check if user is in the ignored users list
+	*/
+	isUserIgnored(username) {
+		const { ignoredUsers } = this.config;
+		if (ignoredUsers.length === 0) return { valid: true };
+		const isIgnored = ignoredUsers.includes(username);
+		return {
+			valid: !isIgnored,
+			reason: isIgnored ? `User @${username} is in the ignored users list and cannot self-assign issues` : void 0
+		};
+	}
+	/**
+	* Check if issue is closed
+	*/
+	isIssueClosed(issue) {
+		const isClosed = issue.state === "closed";
+		return {
+			valid: !isClosed,
+			reason: isClosed ? `Issue #${issue.number} is closed and cannot be assigned` : void 0
+		};
+	}
+	/**
+	* Run all pre-assignment validations
+	*/
+	async validateAssignment(issue, username) {
+		const closedCheck = this.isIssueClosed(issue);
+		if (!closedCheck.valid) return closedCheck;
+		if (this.isAlreadyAssigned(issue)) {
+			const assignee = issue.assignee?.login ?? "unknown";
+			return {
+				valid: false,
+				reason: `Issue #${issue.number} is already assigned to @${assignee}`
+			};
+		}
+		const requiredLabelCheck = this.hasRequiredLabel(issue);
+		if (!requiredLabelCheck.valid) return requiredLabelCheck;
+		const selfAssignCheck = this.canSelfAssignOwnIssue(issue, username);
+		if (!selfAssignCheck.valid) return selfAssignCheck;
+		const ignoredCheck = this.isUserIgnored(username);
+		if (!ignoredCheck.valid) return ignoredCheck;
+		const blockedCheck = await this.wasBlockedFromReassignment(issue.number, username);
+		if (!blockedCheck.valid) return blockedCheck;
+		const maxCheck = await this.hasReachedMaxAssignments(username);
+		if (!maxCheck.valid) return maxCheck;
+		const labelLimitCheck = await this.hasReachedLabelLimit(username, issue.labels ?? []);
+		if (!labelLimitCheck.valid) return labelLimitCheck;
+		return { valid: true };
+	}
+};
+//#endregion
+//#region services/assignment/newcomer-checker.ts
+var NewcomerChecker = class {
+	constructor(issueService) {
+		this.issueService = issueService;
+	}
+	/**
+	* Check whether a user has yet to merge a PR in this repository.
+	*/
+	async isNewcomer(username) {
+		try {
+			return (await this.issueService.searchIssues(`is:pr author:${username} is:merged`)).total_count === 0;
+		} catch (error) {
+			warning(`Failed to check PR history for @${username}: ${error}`);
+			return false;
+		}
+	}
+};
+//#endregion
+//#region services/assignment/assignment-comment.ts
+async function postAssignmentComment(issueNumber, username, config, services, marker) {
+	const { commentService, newcomerChecker, statsService } = services;
+	const [isNewcomer, stats] = await Promise.all([newcomerChecker.isNewcomer(username), statsService.getContributorStats(username)]);
+	const template = isNewcomer ? config.assignedNewcomerText || config.assignedText : config.assignedText;
+	const data = {
+		total_days: config.daysUntilUnassign,
+		unassigned_date: format(add(/* @__PURE__ */ new Date(), { days: config.daysUntilUnassign }), "dd LLLL y"),
+		handle: username,
+		pin_label: config.pinLabel,
+		...stats
+	};
+	if (marker) {
+		const body = commentService.renderTemplate(template, data);
+		await commentService.createCommentOnce(issueNumber, body, marker);
+	} else await commentService.createTemplatedComment(issueNumber, template, data);
+}
+//#endregion
+//#region services/github/comment-service.ts
+const API_VERSION$2 = "2022-11-28";
+var CommentService = class {
+	constructor(octokit, repoContext) {
+		this.octokit = octokit;
+		this.repoContext = repoContext;
+	}
+	/**
+	* Create a comment on an issue with optional mustache templating
+	*/
+	async createComment(issueNumber, body) {
+		await this.octokit.request("POST /repos/{owner}/{repo}/issues/{issue_number}/comments", {
+			owner: this.repoContext.owner,
+			repo: this.repoContext.repo,
+			issue_number: issueNumber,
+			body,
+			headers: { "X-GitHub-Api-Version": API_VERSION$2 }
+		});
+	}
+	async createCommentOnce(issueNumber, body, marker) {
+		for (let page = 1;; page++) {
+			const { data } = await this.octokit.request("GET /repos/{owner}/{repo}/issues/{issue_number}/comments", {
+				...this.repoContext,
+				issue_number: issueNumber,
+				per_page: 100,
+				page,
+				headers: { "X-GitHub-Api-Version": API_VERSION$2 }
+			});
+			if (data.some((comment) => comment.user?.type === "Bot" && comment.body?.includes(marker))) return;
+			if (data.length < 100) break;
+		}
+		await this.createComment(issueNumber, `${body}\n\n${marker}`);
+	}
+	/**
+	* Create a comment using a mustache template
+	*/
+	async createTemplatedComment(issueNumber, template, data) {
+		const body = mustache_mustache.render(template, data);
+		await this.createComment(issueNumber, body);
+	}
+	/**
+	* Render a mustache template without posting (useful for checking content)
+	*/
+	renderTemplate(template, data) {
+		return mustache_mustache.render(template, data);
+	}
+};
+//#endregion
+//#region services/github/issue-service.ts
+const API_VERSION$1 = "2022-11-28";
+var IssueService = class {
+	constructor(octokit, repoContext) {
+		this.octokit = octokit;
+		this.repoContext = repoContext;
+	}
+	async addAssignee(issueNumber, username) {
+		await this.octokit.request("POST /repos/{owner}/{repo}/issues/{issue_number}/assignees", {
+			owner: this.repoContext.owner,
+			repo: this.repoContext.repo,
+			issue_number: issueNumber,
+			assignees: [username],
+			headers: { "X-GitHub-Api-Version": API_VERSION$1 }
+		});
+	}
+	async removeAssignee(issueNumber, username) {
+		await this.octokit.request("DELETE /repos/{owner}/{repo}/issues/{issue_number}/assignees", {
+			owner: this.repoContext.owner,
+			repo: this.repoContext.repo,
+			issue_number: issueNumber,
+			assignees: [username],
+			headers: { "X-GitHub-Api-Version": API_VERSION$1 }
+		});
+	}
+	async addLabel(issueNumber, label) {
+		await this.octokit.request("POST /repos/{owner}/{repo}/issues/{issue_number}/labels", {
+			owner: this.repoContext.owner,
+			repo: this.repoContext.repo,
+			issue_number: issueNumber,
+			labels: [label],
+			headers: { "X-GitHub-Api-Version": API_VERSION$1 }
+		});
+	}
+	async removeLabel(issueNumber, label) {
+		try {
+			await this.octokit.request("DELETE /repos/{owner}/{repo}/issues/{issue_number}/labels/{name}", {
+				owner: this.repoContext.owner,
+				repo: this.repoContext.repo,
+				issue_number: issueNumber,
+				name: label,
+				headers: { "X-GitHub-Api-Version": API_VERSION$1 }
+			});
+		} catch {}
+	}
+	async getComments(issueNumber) {
+		return (await this.octokit.request("GET /repos/{owner}/{repo}/issues/{issue_number}/comments", {
+			owner: this.repoContext.owner,
+			repo: this.repoContext.repo,
+			issue_number: issueNumber,
+			headers: { "X-GitHub-Api-Version": API_VERSION$1 }
+		})).data;
+	}
+	async getIssueEvents(issueNumber) {
+		return (await this.octokit.request("GET /repos/{owner}/{repo}/issues/{issue_number}/events", {
+			owner: this.repoContext.owner,
+			repo: this.repoContext.repo,
+			issue_number: issueNumber,
+			per_page: 100,
+			headers: { "X-GitHub-Api-Version": API_VERSION$1 }
+		})).data;
+	}
+	async getLatestAssignmentDate(issueNumber, assigneeLogin, fallbackDate) {
+		if (!assigneeLogin) return fallbackDate;
+		try {
+			const assignedEvents = (await this.getIssueEvents(issueNumber)).filter((e) => e.event === "assigned" && e.assignee?.login === assigneeLogin);
+			if (assignedEvents.length > 0) {
+				const latest = assignedEvents.reduce((a, b) => new Date(a.created_at || 0) > new Date(b.created_at || 0) ? a : b);
+				return new Date(latest.created_at || fallbackDate.toISOString());
+			}
+		} catch {}
+		return fallbackDate;
+	}
+	async searchIssues(query) {
+		const { owner, repo } = this.repoContext;
+		const fullQuery = `repo:${owner}/${repo} ${query}`;
+		return (await this.octokit.request("GET /search/issues", {
+			q: fullQuery,
+			advanced_search: "true",
+			headers: { "X-GitHub-Api-Version": API_VERSION$1 }
+		})).data;
+	}
+	async getAssignmentCount(username) {
+		return (await this.searchIssues(`is:issue is:open assignee:${username}`)).items.length;
+	}
+	async getAssignmentCountPerLabel(username, labels) {
+		const labelCounts = /* @__PURE__ */ new Map();
+		if (labels.length === 0) return labelCounts;
+		for (const label of labels) {
+			const result = await this.searchIssues(`is:issue assignee:${username} label:"${label}"`);
+			labelCounts.set(label, result.total_count || 0);
+		}
+		return labelCounts;
+	}
+	/**
+	* Assign user and add label in parallel
+	*/
+	async assignWithLabel(issueNumber, username, label) {
+		await Promise.all([this.addAssignee(issueNumber, username), this.addLabel(issueNumber, label)]);
+	}
+	/**
+	* Remove assignee and labels in parallel (for unassignment)
+	*/
+	async unassignWithLabels(issueNumber, username, labelsToRemove) {
+		return Promise.allSettled([this.removeAssignee(issueNumber, username), ...labelsToRemove.map((label) => this.removeLabel(issueNumber, label))]);
+	}
+};
+//#endregion
+//#region services/github/team-service.ts
+var TeamService = class {
+	constructor(octokit) {
+		this.octokit = octokit;
+	}
+	/**
+	* Get members of a GitHub team
+	*/
+	async getTeamMembers(org, teamSlug) {
+		try {
+			return (await this.octokit.request("GET /orgs/{org}/teams/{team_slug}/members", {
+				org,
+				team_slug: teamSlug
+			})).data.map((m) => m.login);
+		} catch (error) {
+			warning(`Failed to fetch members for team @${org}/${teamSlug}. Ensure the token has read:org permissions. Error: ${error}`);
+			return [];
+		}
+	}
+	/**
+	* Resolve a list of maintainers that may include team references
+	* Team references use format: @org/team-name
+	*
+	* @param maintainers - Array of usernames or team references
+	* @returns Array of resolved usernames
+	*/
+	async resolveMaintainers(maintainers) {
+		const resolvedMaintainers = /* @__PURE__ */ new Set();
+		for (const maintainer of maintainers) if (maintainer.startsWith("@") && maintainer.includes("/")) {
+			const [org, team] = maintainer.substring(1).split("/");
+			const members = await this.getTeamMembers(org, team);
+			for (const member of members) resolvedMaintainers.add(member);
+		} else resolvedMaintainers.add(maintainer);
+		return Array.from(resolvedMaintainers);
+	}
+	/**
+	* Check if a user is in the maintainers list (resolving teams if needed)
+	*/
+	async isMaintainer(username, maintainers) {
+		return (await this.resolveMaintainers(maintainers)).includes(username);
+	}
+};
+//#endregion
+//#region services/github/stats-service.ts
+const API_VERSION = "2022-11-28";
+var StatsService = class {
+	constructor(octokit, repoContext) {
+		this.octokit = octokit;
+		this.repoContext = repoContext;
+	}
+	/**
+	* Get PR statistics for a contributor in the repository
+	*/
+	async getContributorStats(username) {
+		try {
+			const allPrs = await this.searchPullRequests(`is:pr author:${username}`);
+			const mergedPrs = await this.searchPullRequests(`is:pr author:${username} is:merged`);
+			const total = allPrs.total_count;
+			const merged = mergedPrs.total_count;
+			return {
+				prs_total: total,
+				prs_merged: merged,
+				prs_unmerged: total - merged,
+				prs_merged_percentage: total > 0 ? Math.round(merged / total * 100) : 0
+			};
+		} catch (error) {
+			warning(`Failed to fetch PR stats for @${username}: ${error}`);
+			return {
+				prs_total: 0,
+				prs_merged: 0,
+				prs_unmerged: 0,
+				prs_merged_percentage: 0
+			};
+		}
+	}
+	/**
+	* Search for pull requests
+	*/
+	async searchPullRequests(query) {
+		const { owner, repo } = this.repoContext;
+		const fullQuery = `repo:${owner}/${repo} ${query}`;
+		return (await this.octokit.request("GET /search/issues", {
+			q: fullQuery,
+			advanced_search: "true",
+			headers: { "X-GitHub-Api-Version": API_VERSION }
+		})).data;
+	}
+};
+//#endregion
+//#region handlers/assignment-handler.ts
+async function handleAssignment() {
+	const { action, assignee, issue } = github_context.payload;
+	if (action !== "assigned" || !issue || !assignee?.login) return;
+	if (issue.pull_request || assignee.type === "Bot") return;
+	const config = getConfig();
+	const octokit = createOctokitClient(config.githubToken);
+	const repo = github_context.repo;
+	await postAssignmentComment(issue.number, assignee.login, config, {
+		commentService: new CommentService(octokit, repo),
+		newcomerChecker: new NewcomerChecker(new IssueService(octokit, repo)),
+		statsService: new StatsService(octokit, repo)
+	}, `<!-- assignment-comment:${github_context.runId} -->`);
+}
+//#endregion
 //#region commands/assign-user.command.ts
 var AssignUserCommand = class {
 	constructor(parsedCommand) {
@@ -41860,7 +42422,7 @@ var AssignUserCommand = class {
 	}
 	async execute(context, services) {
 		const { issue, config } = context;
-		const { issueService, commentService, newcomerChecker, statsService } = services;
+		const { issueService } = services;
 		const targetUsername = this.parsedCommand.targetUsername;
 		info(`Starting issue assignment to user`);
 		if (!targetUsername) {
@@ -41872,21 +42434,9 @@ var AssignUserCommand = class {
 			};
 		}
 		info(`🤖 Assigning @${targetUsername} to issue #${issue?.number}`);
-		const isNewcomer = await newcomerChecker.isNewcomer(targetUsername);
-		const commentTemplate = isNewcomer ? config.assignedNewcomerText : config.assignedText;
-		info(`🤖 User @${targetUsername} is ${isNewcomer ? "a newcomer" : "a returning contributor"}`);
-		const stats = await statsService.getContributorStats(targetUsername);
-		info(`🤖 @${targetUsername} has ${stats.prs_total} PRs (${stats.prs_merged} merged, ${stats.prs_merged_percentage}%)`);
-		await Promise.all([issueService.assignWithLabel(Number(issue?.number), targetUsername.trim(), config.assignedLabel), commentService.createTemplatedComment(Number(issue?.number), commentTemplate, {
-			total_days: config.daysUntilUnassign,
-			unassigned_date: format(add(/* @__PURE__ */ new Date(), { days: config.daysUntilUnassign }), "dd LLLL y"),
-			handle: targetUsername,
-			pin_label: config.pinLabel,
-			prs_total: stats.prs_total,
-			prs_merged: stats.prs_merged,
-			prs_unmerged: stats.prs_unmerged,
-			prs_merged_percentage: stats.prs_merged_percentage
-		})]);
+		const issueNumber = Number(issue?.number);
+		await issueService.assignWithLabel(issueNumber, targetUsername.trim(), config.assignedLabel);
+		if (!config.assignmentCommentOnEvent) await postAssignmentComment(issueNumber, targetUsername, config, services);
 		info(`🤖 Issue #${issue?.number} assigned!`);
 		setOutput("assigned", "yes");
 		return {
@@ -42023,7 +42573,7 @@ var CommandParser = class {
 var SelfAssignCommand = class {
 	async execute(context, services) {
 		const { issue, comment, config } = context;
-		const { issueService, commentService, validator, newcomerChecker, statsService } = services;
+		const { issueService, commentService, validator } = services;
 		const username = comment?.user?.login;
 		info(`🤖 Starting assignment for issue #${issue?.number} in repo "${context.repoOwner}/${context.repoName}"`);
 		const validation = await validator.validateAssignment({
@@ -42084,21 +42634,9 @@ var SelfAssignCommand = class {
 			};
 		}
 		info(`🤖 Assigning @${username} to issue #${issue?.number}`);
-		const isNewcomer = await newcomerChecker.isNewcomer(username);
-		const commentTemplate = isNewcomer ? config.assignedNewcomerText : config.assignedText;
-		info(`🤖 User @${username} is ${isNewcomer ? "a newcomer" : "a returning contributor"}`);
-		const stats = await statsService.getContributorStats(username);
-		info(`🤖 @${username} has ${stats.prs_total} PRs (${stats.prs_merged} merged, ${stats.prs_merged_percentage}%)`);
-		await Promise.all([issueService.assignWithLabel(Number(issue?.number), username, config.assignedLabel), commentService.createTemplatedComment(Number(issue?.number), commentTemplate, {
-			total_days: config.daysUntilUnassign,
-			unassigned_date: format(add(/* @__PURE__ */ new Date(), { days: config.daysUntilUnassign }), "dd LLLL y"),
-			handle: username,
-			pin_label: config.pinLabel,
-			prs_total: stats.prs_total,
-			prs_merged: stats.prs_merged,
-			prs_unmerged: stats.prs_unmerged,
-			prs_merged_percentage: stats.prs_merged_percentage
-		})]);
+		const issueNumber = Number(issue?.number);
+		await issueService.assignWithLabel(issueNumber, username, config.assignedLabel);
+		if (!config.assignmentCommentOnEvent) await postAssignmentComment(issueNumber, username, config, services);
 		info(`🤖 Issue #${issue?.number} assigned!`);
 		setOutput("assigned", "yes");
 		return {
@@ -42433,534 +42971,6 @@ var RequestAssignmentCommand = class {
 	}
 };
 //#endregion
-//#region core/config.ts
-let cachedConfig = null;
-function getConfig() {
-	if (cachedConfig) return cachedConfig;
-	cachedConfig = loadConfig();
-	return cachedConfig;
-}
-/**
-* Helper function to get input with backward compatibility for deprecated names
-* Checks new name first, then falls back to deprecated name with a warning
-*/
-function getInputWithDeprecation(newName, deprecatedName) {
-	const newValue = getInput(newName);
-	const deprecatedValue = getInput(deprecatedName);
-	if (deprecatedValue && !newValue) {
-		warning(`⚠️ The input '${deprecatedName}' is deprecated and will be removed in a future version. Please use '${newName}' instead.`);
-		return deprecatedValue;
-	}
-	return newValue;
-}
-function loadConfig() {
-	const githubToken = getInput("github_token");
-	if (!githubToken) throw new Error("Missing required input: github_token");
-	const discordButtonsEnabled = getInput("discord_buttons_enabled") === "true";
-	const maintainersInput = getInput("maintainers");
-	const maxAssignmentsInput = getInput("max_assignments") || "3";
-	const maxOverallLabelsInput = getInput("max_overall_assignment_labels");
-	const reminderDaysInput = getInput("reminder_days");
-	let reminderDays = "auto";
-	if (reminderDaysInput !== "auto") {
-		const parsed = Number.parseInt(reminderDaysInput, 10);
-		reminderDays = Number.isNaN(parsed) ? "auto" : parsed;
-	}
-	return {
-		githubToken,
-		selfAssignCmd: getInput("self_assign_cmd"),
-		selfUnassignCmd: getInput("self_unassign_cmd"),
-		assignUserCmd: getInput("assign_user_cmd"),
-		unassignUserCmd: getInput("unassign_user_cmd"),
-		assignedLabel: getInput("assigned_label"),
-		requiredLabel: getInput("required_label"),
-		pinLabel: getInput("pin_label"),
-		staleAssignmentLabel: getInput("stale_assignment_label"),
-		daysUntilUnassign: Number(getInput("days_until_unassign")) || 14,
-		maintainers: maintainersInput ? maintainersInput.split(",").map((m) => m.trim()).filter(Boolean) : [],
-		enableAutoSuggestion: getBooleanInput("enable_auto_suggestion"),
-		requireApproval: getBooleanInput("require_approval") || discordButtonsEnabled,
-		discordWebhookUrl: getInput("discord_webhook_url"),
-		discordButtonsEnabled,
-		discordBotToken: getInput("discord_bot_token"),
-		discordChannelId: getInput("discord_channel_id"),
-		discordButtonSecret: getInput("discord_button_secret"),
-		discordHandlerUrl: getInput("discord_handler_url"),
-		allowSelfAssignAuthor: getInput("allow_self_assign_author") !== "false",
-		blockAssignment: getInput("block_assignment") === "true",
-		maxAssignments: maxAssignmentsInput === "unlimited" ? Number.POSITIVE_INFINITY : Number.parseInt(maxAssignmentsInput, 10),
-		maxOverallAssignmentLabels: maxOverallLabelsInput ? maxOverallLabelsInput.split(",").map((l) => l.trim()).filter(Boolean) : [],
-		maxOverallAssignmentCount: Number.parseInt(getInput("max_overall_assignment_count") || "0", 10),
-		enableReminder: getInput("enable_reminder") === "true",
-		reminderDays,
-		assignedText: getInputWithDeprecation("assigned_text", "assigned_comment"),
-		assignedNewcomerText: getInputWithDeprecation("assigned_newcomer_text", "assigned_comment_newcomer"),
-		unassignedText: getInputWithDeprecation("unassigned_text", "unassigned_comment"),
-		selfUnassignedText: getInputWithDeprecation("self_unassigned_text", "unassigned_comment") || getInputWithDeprecation("unassigned_text", "unassigned_comment"),
-		alreadyAssignedText: getInputWithDeprecation("already_assigned_text", "already_assigned_comment"),
-		alreadyAssignedPinnedText: getInputWithDeprecation("already_assigned_pinned_text", "already_assigned_comment_pinned"),
-		assignmentSuggestionText: getInputWithDeprecation("assignment_suggestion_text", "assignment_suggestion_comment"),
-		blockAssignmentText: getInputWithDeprecation("block_assignment_text", "block_assignment_comment"),
-		reminderText: getInputWithDeprecation("reminder_text", "reminder_comment"),
-		maxAssignmentsText: getInputWithDeprecation("max_assignments_text", "max_assignments_message"),
-		maxOverallAssignmentText: getInputWithDeprecation("max_overall_assignment_text", "max_overall_assignment_message"),
-		selfAssignAuthorBlockedText: getInputWithDeprecation("self_assign_author_blocked_text", "self_assign_author_blocked_comment"),
-		ignoredUsers: getInput("ignored_users") ? getInput("ignored_users").split(",").map((u) => u.trim()).filter(Boolean) : [],
-		ignoredText: getInputWithDeprecation("ignored_text", "ignored_message"),
-		closedIssueAssignmentText: getInputWithDeprecation("closed_issue_assignment_text", "closed_issue_assignment_comment")
-	};
-}
-//#endregion
-//#region core/octokit-client.ts
-const ThrottledOctokit = Octokit.plugin(throttling);
-function createOctokitClient(token) {
-	return new ThrottledOctokit({
-		auth: token,
-		throttle: {
-			onRateLimit: (retryAfter, options, _octokit, retryCount) => {
-				warning(`Request quota exhausted for request ${options.method} ${options.url}`);
-				if (retryCount < 1) {
-					warning(`Retrying after ${retryAfter} seconds!`);
-					return true;
-				}
-				return false;
-			},
-			onSecondaryRateLimit: (retryAfter, options, _octokit, retryCount) => {
-				warning(`SecondaryRateLimit detected for request ${options.method} ${options.url}`);
-				if (retryCount < 2) {
-					warning(`Secondary rate limit hit. Retrying after ${retryAfter} seconds!`);
-					return true;
-				}
-				return false;
-			}
-		}
-	});
-}
-//#endregion
-//#region services/assignment/assignment-validator.ts
-var AssignmentValidator = class {
-	constructor(issueService, config) {
-		this.issueService = issueService;
-		this.config = config;
-	}
-	/**
-	* Check if an issue is already assigned
-	*/
-	isAlreadyAssigned(issue) {
-		return !!(issue.assignee || (issue.assignees?.length ?? 0) > 0);
-	}
-	/**
-	* Check if the issue has a pin label (exempt from unassignment)
-	*/
-	isIssuePinned(issue) {
-		const { pinLabel } = this.config;
-		return issue.labels?.some((label) => {
-			return (typeof label === "string" ? label : label.name) === pinLabel;
-		}) ?? false;
-	}
-	/**
-	* Check if issue has the required label (if configured)
-	*/
-	hasRequiredLabel(issue) {
-		const { requiredLabel } = this.config;
-		if (!requiredLabel) return { valid: true };
-		const hasLabel = issue.labels?.some((label) => {
-			return (typeof label === "string" ? label : label.name) === requiredLabel;
-		});
-		return {
-			valid: !!hasLabel,
-			reason: hasLabel ? void 0 : `Missing required label: "${requiredLabel}" not found in issue #${issue.number}`
-		};
-	}
-	/**
-	* Check if a user can self-assign their own issue
-	*/
-	canSelfAssignOwnIssue(issue, commenterLogin) {
-		const { allowSelfAssignAuthor } = this.config;
-		if (allowSelfAssignAuthor) return { valid: true };
-		const isAuthor = issue.user?.login === commenterLogin;
-		return {
-			valid: !isAuthor,
-			reason: isAuthor ? `User @${commenterLogin} cannot self-assign their own issue #${issue.number}` : void 0
-		};
-	}
-	/**
-	* Generate hidden HTML comment marker for unassignment tracking
-	* This survives template customizations and is machine-readable
-	*/
-	getUnassignMarker(username) {
-		return `<!-- unassigned:${username} -->`;
-	}
-	/**
-	* Check if user was previously unassigned and is blocked from reassignment
-	*/
-	async wasBlockedFromReassignment(issueNumber, username) {
-		const { blockAssignment, unassignUserCmd, unassignedText } = this.config;
-		if (!blockAssignment) return { valid: true };
-		const comments = await this.issueService.getComments(issueNumber);
-		const marker = this.getUnassignMarker(username);
-		const wasUnassigned = comments.some((comment) => {
-			const hasMarker = comment.body?.includes(marker);
-			const hasManualUnassign = comment.body?.includes(`${unassignUserCmd} @${username}`);
-			const hasRenderedComment = comment.body?.includes(mustache_mustache.render(unassignedText, { handle: username }));
-			return hasMarker || hasManualUnassign || hasRenderedComment;
-		});
-		return {
-			valid: !wasUnassigned,
-			reason: wasUnassigned ? `User @${username} was previously unassigned from issue #${issueNumber}` : void 0
-		};
-	}
-	/**
-	* Get the unassign comment body with hidden marker for tracking
-	*/
-	getUnassignCommentBody(template, data) {
-		const marker = this.getUnassignMarker(data.handle);
-		return `${mustache_mustache.render(template, data)}\n${marker}`;
-	}
-	/**
-	* Check if user has reached max assignment count
-	*/
-	async hasReachedMaxAssignments(username) {
-		const { maxAssignments } = this.config;
-		if (maxAssignments === Number.POSITIVE_INFINITY) return { valid: true };
-		const count = await this.issueService.getAssignmentCount(username);
-		return {
-			valid: count < maxAssignments,
-			reason: count >= maxAssignments ? `User @${username} has reached the maximum number of assignments (${maxAssignments})` : void 0
-		};
-	}
-	/**
-	* Check if user has reached per-label assignment limits
-	*/
-	async hasReachedLabelLimit(username, issueLabels) {
-		const { maxOverallAssignmentLabels, maxOverallAssignmentCount } = this.config;
-		if (maxOverallAssignmentLabels.length === 0 || maxOverallAssignmentCount <= 0) return { valid: true };
-		const matchingLabels = issueLabels.map((l) => typeof l === "string" ? l : l.name ?? "").filter((label) => maxOverallAssignmentLabels.includes(label));
-		if (matchingLabels.length === 0) return { valid: true };
-		const labelCounts = await this.issueService.getAssignmentCountPerLabel(username, maxOverallAssignmentLabels);
-		for (const label of matchingLabels) {
-			const count = labelCounts.get(label) ?? 0;
-			if (count >= maxOverallAssignmentCount) return {
-				valid: false,
-				reason: `User @${username} has reached the assignment limit for label "${label}" (${count}/${maxOverallAssignmentCount})`
-			};
-		}
-		return { valid: true };
-	}
-	/**
-	* Check if user is in the ignored users list
-	*/
-	isUserIgnored(username) {
-		const { ignoredUsers } = this.config;
-		if (ignoredUsers.length === 0) return { valid: true };
-		const isIgnored = ignoredUsers.includes(username);
-		return {
-			valid: !isIgnored,
-			reason: isIgnored ? `User @${username} is in the ignored users list and cannot self-assign issues` : void 0
-		};
-	}
-	/**
-	* Check if issue is closed
-	*/
-	isIssueClosed(issue) {
-		const isClosed = issue.state === "closed";
-		return {
-			valid: !isClosed,
-			reason: isClosed ? `Issue #${issue.number} is closed and cannot be assigned` : void 0
-		};
-	}
-	/**
-	* Run all pre-assignment validations
-	*/
-	async validateAssignment(issue, username) {
-		const closedCheck = this.isIssueClosed(issue);
-		if (!closedCheck.valid) return closedCheck;
-		if (this.isAlreadyAssigned(issue)) {
-			const assignee = issue.assignee?.login ?? "unknown";
-			return {
-				valid: false,
-				reason: `Issue #${issue.number} is already assigned to @${assignee}`
-			};
-		}
-		const requiredLabelCheck = this.hasRequiredLabel(issue);
-		if (!requiredLabelCheck.valid) return requiredLabelCheck;
-		const selfAssignCheck = this.canSelfAssignOwnIssue(issue, username);
-		if (!selfAssignCheck.valid) return selfAssignCheck;
-		const ignoredCheck = this.isUserIgnored(username);
-		if (!ignoredCheck.valid) return ignoredCheck;
-		const blockedCheck = await this.wasBlockedFromReassignment(issue.number, username);
-		if (!blockedCheck.valid) return blockedCheck;
-		const maxCheck = await this.hasReachedMaxAssignments(username);
-		if (!maxCheck.valid) return maxCheck;
-		const labelLimitCheck = await this.hasReachedLabelLimit(username, issue.labels ?? []);
-		if (!labelLimitCheck.valid) return labelLimitCheck;
-		return { valid: true };
-	}
-};
-//#endregion
-//#region services/assignment/newcomer-checker.ts
-var NewcomerChecker = class {
-	constructor(issueService) {
-		this.issueService = issueService;
-	}
-	/**
-	* Check if a user is a newcomer (has never opened a PR in this repo)
-	*/
-	async isNewcomer(username) {
-		try {
-			return (await this.issueService.searchIssues(`is:pr author:${username}`)).total_count === 0;
-		} catch (error) {
-			warning(`Failed to check PR history for @${username}: ${error}`);
-			return false;
-		}
-	}
-};
-//#endregion
-//#region services/github/comment-service.ts
-const API_VERSION$2 = "2022-11-28";
-var CommentService = class {
-	constructor(octokit, repoContext) {
-		this.octokit = octokit;
-		this.repoContext = repoContext;
-	}
-	/**
-	* Create a comment on an issue with optional mustache templating
-	*/
-	async createComment(issueNumber, body) {
-		await this.octokit.request("POST /repos/{owner}/{repo}/issues/{issue_number}/comments", {
-			owner: this.repoContext.owner,
-			repo: this.repoContext.repo,
-			issue_number: issueNumber,
-			body,
-			headers: { "X-GitHub-Api-Version": API_VERSION$2 }
-		});
-	}
-	async createCommentOnce(issueNumber, body, marker) {
-		for (let page = 1;; page++) {
-			const { data } = await this.octokit.request("GET /repos/{owner}/{repo}/issues/{issue_number}/comments", {
-				...this.repoContext,
-				issue_number: issueNumber,
-				per_page: 100,
-				page,
-				headers: { "X-GitHub-Api-Version": API_VERSION$2 }
-			});
-			if (data.some((comment) => comment.user?.type === "Bot" && comment.body?.includes(marker))) return;
-			if (data.length < 100) break;
-		}
-		await this.createComment(issueNumber, `${body}\n\n${marker}`);
-	}
-	/**
-	* Create a comment using a mustache template
-	*/
-	async createTemplatedComment(issueNumber, template, data) {
-		const body = mustache_mustache.render(template, data);
-		await this.createComment(issueNumber, body);
-	}
-	/**
-	* Render a mustache template without posting (useful for checking content)
-	*/
-	renderTemplate(template, data) {
-		return mustache_mustache.render(template, data);
-	}
-};
-//#endregion
-//#region services/github/issue-service.ts
-const API_VERSION$1 = "2022-11-28";
-var IssueService = class {
-	constructor(octokit, repoContext) {
-		this.octokit = octokit;
-		this.repoContext = repoContext;
-	}
-	async addAssignee(issueNumber, username) {
-		await this.octokit.request("POST /repos/{owner}/{repo}/issues/{issue_number}/assignees", {
-			owner: this.repoContext.owner,
-			repo: this.repoContext.repo,
-			issue_number: issueNumber,
-			assignees: [username],
-			headers: { "X-GitHub-Api-Version": API_VERSION$1 }
-		});
-	}
-	async removeAssignee(issueNumber, username) {
-		await this.octokit.request("DELETE /repos/{owner}/{repo}/issues/{issue_number}/assignees", {
-			owner: this.repoContext.owner,
-			repo: this.repoContext.repo,
-			issue_number: issueNumber,
-			assignees: [username],
-			headers: { "X-GitHub-Api-Version": API_VERSION$1 }
-		});
-	}
-	async addLabel(issueNumber, label) {
-		await this.octokit.request("POST /repos/{owner}/{repo}/issues/{issue_number}/labels", {
-			owner: this.repoContext.owner,
-			repo: this.repoContext.repo,
-			issue_number: issueNumber,
-			labels: [label],
-			headers: { "X-GitHub-Api-Version": API_VERSION$1 }
-		});
-	}
-	async removeLabel(issueNumber, label) {
-		try {
-			await this.octokit.request("DELETE /repos/{owner}/{repo}/issues/{issue_number}/labels/{name}", {
-				owner: this.repoContext.owner,
-				repo: this.repoContext.repo,
-				issue_number: issueNumber,
-				name: label,
-				headers: { "X-GitHub-Api-Version": API_VERSION$1 }
-			});
-		} catch {}
-	}
-	async getComments(issueNumber) {
-		return (await this.octokit.request("GET /repos/{owner}/{repo}/issues/{issue_number}/comments", {
-			owner: this.repoContext.owner,
-			repo: this.repoContext.repo,
-			issue_number: issueNumber,
-			headers: { "X-GitHub-Api-Version": API_VERSION$1 }
-		})).data;
-	}
-	async getIssueEvents(issueNumber) {
-		return (await this.octokit.request("GET /repos/{owner}/{repo}/issues/{issue_number}/events", {
-			owner: this.repoContext.owner,
-			repo: this.repoContext.repo,
-			issue_number: issueNumber,
-			per_page: 100,
-			headers: { "X-GitHub-Api-Version": API_VERSION$1 }
-		})).data;
-	}
-	async getLatestAssignmentDate(issueNumber, assigneeLogin, fallbackDate) {
-		if (!assigneeLogin) return fallbackDate;
-		try {
-			const assignedEvents = (await this.getIssueEvents(issueNumber)).filter((e) => e.event === "assigned" && e.assignee?.login === assigneeLogin);
-			if (assignedEvents.length > 0) {
-				const latest = assignedEvents.reduce((a, b) => new Date(a.created_at || 0) > new Date(b.created_at || 0) ? a : b);
-				return new Date(latest.created_at || fallbackDate.toISOString());
-			}
-		} catch {}
-		return fallbackDate;
-	}
-	async searchIssues(query) {
-		const { owner, repo } = this.repoContext;
-		const fullQuery = `repo:${owner}/${repo} ${query}`;
-		return (await this.octokit.request("GET /search/issues", {
-			q: fullQuery,
-			advanced_search: "true",
-			headers: { "X-GitHub-Api-Version": API_VERSION$1 }
-		})).data;
-	}
-	async getAssignmentCount(username) {
-		return (await this.searchIssues(`is:issue is:open assignee:${username}`)).items.length;
-	}
-	async getAssignmentCountPerLabel(username, labels) {
-		const labelCounts = /* @__PURE__ */ new Map();
-		if (labels.length === 0) return labelCounts;
-		for (const label of labels) {
-			const result = await this.searchIssues(`is:issue assignee:${username} label:"${label}"`);
-			labelCounts.set(label, result.total_count || 0);
-		}
-		return labelCounts;
-	}
-	/**
-	* Assign user and add label in parallel
-	*/
-	async assignWithLabel(issueNumber, username, label) {
-		await Promise.all([this.addAssignee(issueNumber, username), this.addLabel(issueNumber, label)]);
-	}
-	/**
-	* Remove assignee and labels in parallel (for unassignment)
-	*/
-	async unassignWithLabels(issueNumber, username, labelsToRemove) {
-		return Promise.allSettled([this.removeAssignee(issueNumber, username), ...labelsToRemove.map((label) => this.removeLabel(issueNumber, label))]);
-	}
-};
-//#endregion
-//#region services/github/team-service.ts
-var TeamService = class {
-	constructor(octokit) {
-		this.octokit = octokit;
-	}
-	/**
-	* Get members of a GitHub team
-	*/
-	async getTeamMembers(org, teamSlug) {
-		try {
-			return (await this.octokit.request("GET /orgs/{org}/teams/{team_slug}/members", {
-				org,
-				team_slug: teamSlug
-			})).data.map((m) => m.login);
-		} catch (error) {
-			warning(`Failed to fetch members for team @${org}/${teamSlug}. Ensure the token has read:org permissions. Error: ${error}`);
-			return [];
-		}
-	}
-	/**
-	* Resolve a list of maintainers that may include team references
-	* Team references use format: @org/team-name
-	*
-	* @param maintainers - Array of usernames or team references
-	* @returns Array of resolved usernames
-	*/
-	async resolveMaintainers(maintainers) {
-		const resolvedMaintainers = /* @__PURE__ */ new Set();
-		for (const maintainer of maintainers) if (maintainer.startsWith("@") && maintainer.includes("/")) {
-			const [org, team] = maintainer.substring(1).split("/");
-			const members = await this.getTeamMembers(org, team);
-			for (const member of members) resolvedMaintainers.add(member);
-		} else resolvedMaintainers.add(maintainer);
-		return Array.from(resolvedMaintainers);
-	}
-	/**
-	* Check if a user is in the maintainers list (resolving teams if needed)
-	*/
-	async isMaintainer(username, maintainers) {
-		return (await this.resolveMaintainers(maintainers)).includes(username);
-	}
-};
-//#endregion
-//#region services/github/stats-service.ts
-const API_VERSION = "2022-11-28";
-var StatsService = class {
-	constructor(octokit, repoContext) {
-		this.octokit = octokit;
-		this.repoContext = repoContext;
-	}
-	/**
-	* Get PR statistics for a contributor in the repository
-	*/
-	async getContributorStats(username) {
-		try {
-			const allPrs = await this.searchPullRequests(`is:pr author:${username}`);
-			const mergedPrs = await this.searchPullRequests(`is:pr author:${username} is:merged`);
-			const total = allPrs.total_count;
-			const merged = mergedPrs.total_count;
-			return {
-				prs_total: total,
-				prs_merged: merged,
-				prs_unmerged: total - merged,
-				prs_merged_percentage: total > 0 ? Math.round(merged / total * 100) : 0
-			};
-		} catch (error) {
-			warning(`Failed to fetch PR stats for @${username}: ${error}`);
-			return {
-				prs_total: 0,
-				prs_merged: 0,
-				prs_unmerged: 0,
-				prs_merged_percentage: 0
-			};
-		}
-	}
-	/**
-	* Search for pull requests
-	*/
-	async searchPullRequests(query) {
-		const { owner, repo } = this.repoContext;
-		const fullQuery = `repo:${owner}/${repo} ${query}`;
-		return (await this.octokit.request("GET /search/issues", {
-			q: fullQuery,
-			advanced_search: "true",
-			headers: { "X-GitHub-Api-Version": API_VERSION }
-		})).data;
-	}
-};
-//#endregion
 //#region handlers/comment-handler.ts
 var CommentHandler = class {
 	constructor() {
@@ -43291,6 +43301,7 @@ var ScheduleHandler = class {
 	const event = github_context.eventName;
 	try {
 		if (event === "issue_comment") await new CommentHandler().handle_issue_comment();
+		else if (event === "issues") await handleAssignment();
 		else if (event === "workflow_dispatch" || event === "schedule") await new ScheduleHandler().handle_unassignments();
 		else return;
 	} catch (error) {

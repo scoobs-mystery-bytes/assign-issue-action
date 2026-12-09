@@ -3,13 +3,15 @@ name: Detect assignment requests
 on:
   issue_comment:
     types: [created]
+  issues:
+    types: [assigned]
 
 permissions:
   issues: read
 
 jobs:
   detect:
-    if: ${{ !github.event.issue.pull_request }}
+    if: ${{ github.event_name == 'issue_comment' && !github.event.issue.pull_request }}
     runs-on: ubuntu-latest
     steps:
       - uses: scoobs-mystery-bytes/assign-issue-action@REPLACE_WITH_BUILT_COMMIT_SHA
@@ -26,3 +28,12 @@ jobs:
           COMMENT_URL: ${{ steps.request.outputs.comment_url }}
         run: |
           printf 'Review assignment of issue %s to %s: %s\n' "$ISSUE_NUMBER" "$REQUESTER" "$COMMENT_URL"
+
+  assignment-comment:
+    if: github.event_name == 'issues'
+    permissions:
+      issues: write
+      pull-requests: read
+    runs-on: ubuntu-latest
+    steps:
+      - uses: scoobs-mystery-bytes/assign-issue-action@REPLACE_WITH_BUILT_COMMIT_SHA
