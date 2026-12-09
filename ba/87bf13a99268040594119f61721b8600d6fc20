@@ -1,0 +1,31 @@
+core/__tests__/config.test.ts
+  s_ccfc23d4daaa3d::t_c0f65dced13547 93-104
+action.yml
+  s_ccfc23d4daaa3d::t_c0f65dced13547 264,294-295
+services/assignment/assignment-validator.ts
+  s_ccfc23d4daaa3d::t_c0f65dced13547 156-157
+README.md
+  s_ccfc23d4daaa3d::t_c0f65dced13547 139,142
+core/config.ts
+  s_ccfc23d4daaa3d::t_c0f65dced13547 107,157-160
+services/assignment/__tests__/assignment-validator.test.ts
+  s_ccfc23d4daaa3d::t_c0f65dced13547 265-276
+dist/index.mjs
+  s_ccfc23d4daaa3d::t_8f335b90b51ff6 42461,42491,42625
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "ba87bf13a99268040594119f61721b8600d6fc20",
+  "prompts": {},
+  "sessions": {
+    "s_ccfc23d4daaa3d": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a25954-86a2-7063-9e69-4b840b97ac4d",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "scoobs-mystery-bytes <15992407+scoobs-mystery-bytes@users.noreply.github.com>"
+    }
+  }
+}
