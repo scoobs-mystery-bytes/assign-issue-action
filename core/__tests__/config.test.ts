@@ -90,6 +90,18 @@ describe('config', () => {
       expect(config.maxOverallAssignmentCount).toBe(2)
     })
 
+    it('loads an unlimited assignment count', () => {
+      const original = mockGetInput.getMockImplementation()
+      mockGetInput.mockImplementation((name: string): string =>
+        name === 'max_assignments' ? 'unlimited' : (original?.(name) ?? ''),
+      )
+      try {
+        expect(loadConfig().maxAssignments).toBe(Number.POSITIVE_INFINITY)
+      } finally {
+        if (original) mockGetInput.mockImplementation(original)
+      }
+    })
+
     it('should parse array values', () => {
       const config = loadConfig()
 

@@ -153,6 +153,8 @@ export class AssignmentValidator {
    */
   async hasReachedMaxAssignments(username: string): Promise<ValidationResult> {
     const { maxAssignments } = this.config
+    if (maxAssignments === Number.POSITIVE_INFINITY) return { valid: true }
+
     const count = await this.issueService.getAssignmentCount(username)
 
     return {
