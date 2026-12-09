@@ -5,6 +5,7 @@ import type { RepoContext } from './issue-service'
 const API_VERSION = '2022-11-28'
 
 export interface ContributorStats {
+  historyAvailable: boolean
   /** Total number of PRs by the contributor */
   prs_total: number
   /** Number of merged PRs by the contributor */
@@ -40,6 +41,7 @@ export class StatsService {
       const percentage = total > 0 ? Math.round((merged / total) * 100) : 0
 
       return {
+        historyAvailable: true,
         prs_total: total,
         prs_merged: merged,
         prs_unmerged: unmerged,
@@ -49,6 +51,7 @@ export class StatsService {
       core.warning(`Failed to fetch PR stats for @${username}: ${error}`)
       // Return zeros if we can't fetch stats
       return {
+        historyAvailable: false,
         prs_total: 0,
         prs_merged: 0,
         prs_unmerged: 0,

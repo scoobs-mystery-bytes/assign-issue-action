@@ -1,5 +1,5 @@
 import * as core from '@actions/core'
-import { add, format } from 'date-fns'
+import { postAssignmentComment } from '../services/assignment/assignment-comment'
 import type {
   Command,
   CommandContext,
@@ -16,10 +16,9 @@ export class AssignUserCommand implements Command {
     services: CommandServices,
   ): Promise<CommandResult> {
     const { issue, config } = context
-    const { issueService, commentService, newcomerChecker, statsService } =
-      services
+    const { issueService } = services
 
-    const targetUsername = this.parsedCommand.targetUsername
+    const targetUsername = this.parsedCommand.targetUsername?.trim()
 
     core.info(`Starting issue assignment to user`)
 
@@ -31,46 +30,22 @@ export class AssignUserCommand implements Command {
 
     core.info(`🤖 Assigning @${targetUsername} to issue #${issue?.number}`)
 
-    // Check if newcomer
-    const isNewcomer = await newcomerChecker.isNewcomer(targetUsername)
-    const commentTemplate = isNewcomer
-      ? config.assignedNewcomerText
-      : config.assignedText
-
-    core.info(
-      `🤖 User @${targetUsername} is ${isNewcomer ? 'a newcomer' : 'a returning contributor'}`,
+    const issueNumber = Number(issue?.number)
+    await issueService.assignWithLabel(
+      issueNumber,
+      targetUsername,
+      config.assignedLabel,
     )
 
-    // Fetch PR stats for the contributor
-    const stats = await statsService.getContributorStats(targetUsername)
-    core.info(
-      `🤖 @${targetUsername} has ${stats.prs_total} PRs (${stats.prs_merged} merged, ${stats.prs_merged_percentage}%)`,
-    )
-
-    await Promise.all([
-      issueService.assignWithLabel(
-        Number(issue?.number),
-        targetUsername.trim(),
-        config.assignedLabel,
-      ),
-      commentService.createTemplatedComment(
-        Number(issue?.number),
-        commentTemplate,
-        {
-          total_days: config.daysUntilUnassign,
-          unassigned_date: format(
-            add(new Date(), { days: config.daysUntilUnassign }),
-            'dd LLLL y',
-          ),
-          handle: targetUsername,
-          pin_label: config.pinLabel,
-          prs_total: stats.prs_total,
-          prs_merged: stats.prs_merged,
-          prs_unmerged: stats.prs_unmerged,
-          prs_merged_percentage: stats.prs_merged_percentage,
-        },
-      ),
-    ])
+    const targetLogin = targetUsername.toLowerCase()
+    const alreadyAssigned =
+      issue?.assignees?.some(
+        ({ login }: { login: string }): boolean =>
+          login.toLowerCase() === targetLogin,
+      ) || issue?.assignee?.login.toLowerCase() === targetLogin
+    if (!config.assignmentCommentOnEvent || alreadyAssigned) {
+      await postAssignmentComment(issueNumber, targetUsername, config, services)
+    }
 
     core.info(`🤖 Issue #${issue?.number} assigned!`)
     core.setOutput('assigned', 'yes')

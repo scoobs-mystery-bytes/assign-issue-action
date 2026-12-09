@@ -1,6 +1,6 @@
 {
   "name": "assign-issue-action",
-  "version": "3.0.1",
+  "version": "0.0.2",
   "description": "Streamline issue assignments with contributor and maintainer commands, scheduled maintenance, and optional Discord notifications and approval workflows.",
   "engines": {
     "node": "24.x",

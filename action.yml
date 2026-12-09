@@ -83,13 +83,17 @@ inputs:
   pin_label:
     default: 📌 Pinned
     description: A label that prevents automatic unassignment, typically for long-term issues.
+  assignment_comment_on_event:
+    description: Defer assignment comments from commands to the issues assigned event. Assignments made by the workflow must use a GitHub App or personal access token.
+    default: "false"
+
   assigned_text:
     description: >
-      The text posted after a returning contributor (has opened a PR before) has assigned themselves to an issue.
+      The text posted when an issue is assigned to a contributor with a merged PR in the repository.
     default: |
       ### 🎉 Issue Assignment Confirmation
 
-      Hey @{{ handle }}, thanks for taking on this issue!
+      Hey @{{ handle }}, thanks for continuing to contribute! You've been assigned to this issue. If you have questions or hit a blocker, let us know here.
 
       > [!IMPORTANT]
       > This issue will be automatically unassigned if idle for **{{ total_days }} days**.
@@ -102,9 +106,11 @@ inputs:
       - Updates and status reports are encouraged to show progress
       </details>
 
+      Happy coding! 🚀
+
   assigned_newcomer_text:
     description: >
-      The text posted after a first-time contributor (has never opened a PR) has assigned themselves to an issue.
+      The welcome text posted when an issue is assigned to a contributor without a merged PR in the repository.
       If not set, defaults to the `assigned_text` text.
     default: |
       ### 🎉 Welcome to the Project!

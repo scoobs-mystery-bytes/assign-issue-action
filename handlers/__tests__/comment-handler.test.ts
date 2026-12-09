@@ -10,14 +10,23 @@ import {
 import type { ActionConfig } from '../../core'
 
 const outputs = new Map<string, unknown>()
-const request = mock(async (route: string): Promise<{ data: unknown }> => {
+function defaultRequest(route: string): Promise<{ data: unknown }> {
   if (route === 'GET /search/issues') {
-    return { data: { total_count: 0, items: [] } }
+    return Promise.resolve({ data: { total_count: 0, items: [] } })
   }
-  return { data: [] }
-})
+  return Promise.resolve({ data: [] })
+}
+const request = mock(
+  (
+    route: string,
+    _options?: Record<string, unknown>,
+  ): Promise<{ data: unknown }> => defaultRequest(route),
+)
 let config: ActionConfig
 const payload = {
+  action: 'created',
+  assignee: undefined as { login: string; type: string } | undefined,
+  sender: { login: 'maintainer', type: 'User' },
   issue: {
     number: 42,
     state: 'open',
@@ -47,7 +56,7 @@ mock.module('@actions/core', () => ({
   },
 }))
 mock.module('@actions/github', () => ({
-  context: { payload, repo: { owner: 'owner', repo: 'repo' } },
+  context: { payload, repo: { owner: 'owner', repo: 'repo' }, runId: 456 },
 }))
 mock.module('../../core', () => ({
   getConfig: (): ActionConfig => config,
@@ -55,6 +64,7 @@ mock.module('../../core', () => ({
 }))
 
 const { default: CommentHandler } = await import('../comment-handler')
+const { handleAssignment } = await import('../assignment-handler')
 
 function expectNoWrites(): void {
   expect(request.mock.calls.every(([route]) => route.startsWith('GET '))).toBe(
@@ -65,6 +75,7 @@ function expectNoWrites(): void {
 describe('CommentHandler approval mode', () => {
   afterEach(() => {
     mock.restore()
+    request.mockImplementation(defaultRequest)
   })
   beforeEach(() => {
     outputs.clear()
@@ -95,6 +106,8 @@ describe('CommentHandler approval mode', () => {
       assignedNewcomerText: 'Assigned to {{handle}}',
       assignmentSuggestionText: 'Use /assign-me',
     } as ActionConfig
+    payload.action = 'created'
+    payload.assignee = undefined
     payload.issue.state = 'open'
     payload.issue.labels = []
     payload.issue.assignee = null
@@ -339,6 +352,75 @@ describe('CommentHandler approval mode', () => {
     expect(outputs.get('assigned')).toBe('yes')
     expect(outputs.get('assignment_requested')).toBe('no')
   })
+
+  it('skips the maintainer assignment comment when assignmentCommentOnEvent is set', async () => {
+    config.assignmentCommentOnEvent = true
+    payload.comment.user.login = 'maintainer'
+    payload.comment.body = '/assign @contributor'
+
+    await new CommentHandler().handle_issue_comment()
+
+    expect(outputs.get('assigned')).toBe('yes')
+    expect(
+      request.mock.calls.some(([route]) => route.endsWith('/comments')),
+    ).toBe(false)
+  })
+
+  for (const { sender, merged, expected } of [
+    {
+      sender: { login: 'maintainer', type: 'User' },
+      merged: 0,
+      expected: 'Welcome',
+    },
+    {
+      sender: { login: 'assignment-app[bot]', type: 'Bot' },
+      merged: 0,
+      expected: 'Welcome',
+    },
+    {
+      sender: { login: 'assignment-app[bot]', type: 'Bot' },
+      merged: 1,
+      expected: 'Thanks',
+    },
+  ]) {
+    it(`posts ${expected} once for an assignment by ${sender.login}`, async () => {
+      payload.action = 'assigned'
+      payload.sender = sender
+      payload.assignee = { login: 'contributor', type: 'User' }
+      config.assignedNewcomerText = 'Welcome @{{handle}}!'
+      config.assignedText = 'Thanks @{{handle}}!'
+      const comments: Array<{ body: string; user: { type: string } }> = []
+      request.mockImplementation(async (route, options) => {
+        if (route === 'GET /search/issues') {
+          return {
+            data: {
+              total_count: String(options?.q).includes('is:merged')
+                ? merged
+                : 2,
+            },
+          }
+        }
+        if (route.startsWith('POST ') && route.endsWith('/comments')) {
+          comments.push({ body: String(options?.body), user: { type: 'Bot' } })
+        }
+        return { data: comments }
+      })
+
+      await handleAssignment()
+      expect(
+        request.mock.calls.filter(
+          ([route, options]) =>
+            route === 'GET /search/issues' &&
+            String(options?.q).includes('is:merged'),
+        ),
+      ).toHaveLength(1)
+      await handleAssignment()
+
+      expect(comments.map(({ body }) => body)).toEqual([
+        `${expected} @contributor!\n\n<!-- assignment-comment:456 -->`,
+      ])
+    })
+  }
 
   it('rejects unauthorized maintainer assignments', async () => {
     payload.comment.body = '/assign @other'

@@ -3,8 +3,10 @@ import { CommentService } from '../comment-service'
 import type { RepoContext } from '../issue-service'
 
 const mockRequest = mock(() => Promise.resolve({ data: {} }))
+const mockAuth = mock(() => Promise.resolve({ tokenType: 'oauth' }))
 
 const mockOctokit = {
+  auth: mockAuth,
   request: mockRequest,
 } as any
 
@@ -17,6 +19,8 @@ describe('CommentService', () => {
   let service: CommentService
 
   beforeEach(() => {
+    mockAuth.mockClear()
+    mockAuth.mockResolvedValue({ tokenType: 'oauth' })
     mockRequest.mockClear()
     mockRequest.mockResolvedValue({ data: {} })
     service = new CommentService(mockOctokit, repoContext)
@@ -46,12 +50,62 @@ describe('CommentService', () => {
       data: [{ body: '<!-- receipt:123 -->', user: { type: 'Bot' } }],
     })
     await service.createCommentOnce(123, 'Received', '<!-- receipt:123 -->')
+    expect(mockAuth).not.toHaveBeenCalled()
     expect(mockRequest).toHaveBeenCalledTimes(2)
     expect(
       mockRequest.mock.calls.every((call: unknown[]) =>
         String(call[0]).startsWith('GET '),
       ),
     ).toBe(true)
+  })
+
+  it('skips an existing comment posted by the personal token owner', async () => {
+    const marker = '<!-- assignment-comment:123 -->'
+    mockRequest.mockResolvedValueOnce({
+      data: [
+        {
+          body: `Previous confirmation\n\n${marker}`,
+          user: { id: 42, type: 'User' },
+        },
+      ],
+    })
+    mockRequest.mockResolvedValueOnce({ data: { id: 42 } })
+
+    await service.createCommentOnce(123, 'Assigned', marker)
+
+    expect(mockRequest).toHaveBeenCalledTimes(2)
+    expect(mockRequest).toHaveBeenLastCalledWith('GET /user', expect.anything())
+  })
+
+  it('continues past another user’s matching marker', async () => {
+    const marker = '<!-- assignment-comment:123 -->'
+    mockRequest.mockResolvedValueOnce({
+      data: [{ body: marker, user: { id: 101, type: 'User' } }],
+    })
+    mockRequest.mockResolvedValueOnce({ data: { id: 42 } })
+
+    await service.createCommentOnce(123, 'Assigned', marker)
+
+    expect(mockRequest).toHaveBeenCalledWith(
+      'POST /repos/{owner}/{repo}/issues/{issue_number}/comments',
+      expect.objectContaining({ body: `Assigned\n\n${marker}` }),
+    )
+  })
+
+  it('skips the user endpoint for an installation token', async () => {
+    const marker = '<!-- assignment-comment:123 -->'
+    mockAuth.mockResolvedValueOnce({ tokenType: 'installation' })
+    mockRequest.mockResolvedValueOnce({
+      data: [{ body: marker, user: { id: 101, type: 'User' } }],
+    })
+
+    await service.createCommentOnce(123, 'Assigned', marker)
+
+    expect(mockRequest).not.toHaveBeenCalledWith('GET /user', expect.anything())
+    expect(mockRequest).toHaveBeenCalledWith(
+      'POST /repos/{owner}/{repo}/issues/{issue_number}/comments',
+      expect.objectContaining({ body: `Assigned\n\n${marker}` }),
+    )
   })
 
   describe('createTemplatedComment', () => {

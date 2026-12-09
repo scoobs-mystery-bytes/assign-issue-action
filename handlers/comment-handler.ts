@@ -21,7 +21,7 @@ import {
   getConfig,
   type OctokitClient,
 } from '../core'
-import { AssignmentValidator, NewcomerChecker } from '../services/assignment'
+import { AssignmentValidator } from '../services/assignment'
 import {
   CommentService,
   IssueService,
@@ -64,7 +64,6 @@ export default class CommentHandler {
       teamService: this.teamService,
       statsService: new StatsService(this.octokit, repoContext),
       validator: new AssignmentValidator(issueService, this.config),
-      newcomerChecker: new NewcomerChecker(issueService),
     }
 
     this.parser = new CommandParser(this.config)

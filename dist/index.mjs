@@ -37400,6 +37400,236 @@ function getOctokit(token, options, ...additionalPlugins) {
     return new GitHubWithPlugins(getOctokitOptions(token, options));
 }
 //# sourceMappingURL=github.js.map
+// EXTERNAL MODULE: ./node_modules/bottleneck/light.js
+var light = __nccwpck_require__(3251);
+;// CONCATENATED MODULE: ./node_modules/@octokit/plugin-throttling/dist-bundle/index.js
+// pkg/dist-src/index.js
+
+
+// pkg/dist-src/version.js
+var plugin_throttling_dist_bundle_VERSION = "0.0.0-development";
+
+// pkg/dist-src/wrap-request.js
+var dist_bundle_noop = () => Promise.resolve();
+function wrapRequest(state, request, options) {
+  return state.retryLimiter.schedule(doRequest, state, request, options);
+}
+async function doRequest(state, request, options) {
+  const { pathname } = new URL(options.url, "http://github.test");
+  const isAuth = isAuthRequest(options.method, pathname);
+  const isWrite = !isAuth && options.method !== "GET" && options.method !== "HEAD";
+  const isSearch = options.method === "GET" && pathname.startsWith("/search/");
+  const isGraphQL = pathname.startsWith("/graphql");
+  const retryCount = ~~request.retryCount;
+  const jobOptions = retryCount > 0 ? { priority: 0, weight: 0 } : {};
+  if (state.clustering) {
+    jobOptions.expiration = 1e3 * 60;
+  }
+  if (isWrite || isGraphQL) {
+    await state.write.key(state.id).schedule(jobOptions, dist_bundle_noop);
+  }
+  if (isWrite && state.triggersNotification(pathname)) {
+    await state.notifications.key(state.id).schedule(jobOptions, dist_bundle_noop);
+  }
+  if (isSearch) {
+    await state.search.key(state.id).schedule(jobOptions, dist_bundle_noop);
+  }
+  const req = (isAuth ? state.auth : state.global).key(state.id).schedule(jobOptions, request, options);
+  if (isGraphQL) {
+    const res = await req;
+    if (res.data.errors != null && res.data.errors.some((error) => error.type === "RATE_LIMITED")) {
+      const error = Object.assign(new Error("GraphQL Rate Limit Exceeded"), {
+        response: res,
+        data: res.data
+      });
+      throw error;
+    }
+  }
+  return req;
+}
+function isAuthRequest(method, pathname) {
+  return method === "PATCH" && // https://docs.github.com/en/rest/apps/apps?apiVersion=2022-11-28#create-a-scoped-access-token
+  /^\/applications\/[^/]+\/token\/scoped$/.test(pathname) || method === "POST" && // https://docs.github.com/en/rest/apps/oauth-applications?apiVersion=2022-11-28#reset-a-token
+  (/^\/applications\/[^/]+\/token$/.test(pathname) || // https://docs.github.com/en/rest/apps/apps?apiVersion=2022-11-28#create-an-installation-access-token-for-an-app
+  /^\/app\/installations\/[^/]+\/access_tokens$/.test(pathname) || // https://docs.github.com/en/apps/oauth-apps/building-oauth-apps/authorizing-oauth-apps
+  pathname === "/login/oauth/access_token");
+}
+
+// pkg/dist-src/generated/triggers-notification-paths.js
+var triggers_notification_paths_default = [
+  "/orgs/{org}/invitations",
+  "/orgs/{org}/invitations/{invitation_id}",
+  "/orgs/{org}/teams/{team_slug}/discussions",
+  "/orgs/{org}/teams/{team_slug}/discussions/{discussion_number}/comments",
+  "/repos/{owner}/{repo}/collaborators/{username}",
+  "/repos/{owner}/{repo}/commits/{commit_sha}/comments",
+  "/repos/{owner}/{repo}/issues",
+  "/repos/{owner}/{repo}/issues/{issue_number}/comments",
+  "/repos/{owner}/{repo}/issues/{issue_number}/sub_issue",
+  "/repos/{owner}/{repo}/issues/{issue_number}/sub_issues/priority",
+  "/repos/{owner}/{repo}/pulls",
+  "/repos/{owner}/{repo}/pulls/{pull_number}/comments",
+  "/repos/{owner}/{repo}/pulls/{pull_number}/comments/{comment_id}/replies",
+  "/repos/{owner}/{repo}/pulls/{pull_number}/merge",
+  "/repos/{owner}/{repo}/pulls/{pull_number}/requested_reviewers",
+  "/repos/{owner}/{repo}/pulls/{pull_number}/reviews",
+  "/repos/{owner}/{repo}/releases",
+  "/teams/{team_id}/discussions",
+  "/teams/{team_id}/discussions/{discussion_number}/comments"
+];
+
+// pkg/dist-src/route-matcher.js
+function routeMatcher(paths) {
+  const regexes = paths.map(
+    (path) => path.split("/").map((c) => c.startsWith("{") ? "(?:.+?)" : c).join("/")
+  );
+  const regex2 = `^(?:${regexes.map((r) => `(?:${r})`).join("|")})[^/]*$`;
+  return new RegExp(regex2, "i");
+}
+
+// pkg/dist-src/index.js
+var regex = routeMatcher(triggers_notification_paths_default);
+var triggersNotification = regex.test.bind(regex);
+var groups = {};
+var createGroups = function(Bottleneck, common) {
+  groups.global = new Bottleneck.Group({
+    id: "octokit-global",
+    maxConcurrent: 10,
+    ...common
+  });
+  groups.auth = new Bottleneck.Group({
+    id: "octokit-auth",
+    maxConcurrent: 1,
+    ...common
+  });
+  groups.search = new Bottleneck.Group({
+    id: "octokit-search",
+    maxConcurrent: 1,
+    minTime: 2e3,
+    ...common
+  });
+  groups.write = new Bottleneck.Group({
+    id: "octokit-write",
+    maxConcurrent: 1,
+    minTime: 1e3,
+    ...common
+  });
+  groups.notifications = new Bottleneck.Group({
+    id: "octokit-notifications",
+    maxConcurrent: 1,
+    minTime: 3e3,
+    ...common
+  });
+};
+function throttling(octokit, octokitOptions) {
+  const {
+    enabled = true,
+    Bottleneck = light,
+    id = "no-id",
+    timeout = 1e3 * 60 * 2,
+    // Redis TTL: 2 minutes
+    connection
+  } = octokitOptions.throttle || {};
+  if (!enabled) {
+    return {};
+  }
+  const common = { timeout };
+  if (typeof connection !== "undefined") {
+    common.connection = connection;
+  }
+  if (groups.global == null) {
+    createGroups(Bottleneck, common);
+  }
+  const state = Object.assign(
+    {
+      clustering: connection != null,
+      triggersNotification,
+      fallbackSecondaryRateRetryAfter: 60,
+      retryAfterBaseValue: 1e3,
+      retryLimiter: new Bottleneck(),
+      id,
+      ...groups
+    },
+    octokitOptions.throttle
+  );
+  if (typeof state.onSecondaryRateLimit !== "function" || typeof state.onRateLimit !== "function") {
+    throw new Error(`octokit/plugin-throttling error:
+        You must pass the onSecondaryRateLimit and onRateLimit error handlers.
+        See https://octokit.github.io/rest.js/#throttling
+
+        const octokit = new Octokit({
+          throttle: {
+            onSecondaryRateLimit: (retryAfter, options) => {/* ... */},
+            onRateLimit: (retryAfter, options) => {/* ... */}
+          }
+        })
+    `);
+  }
+  const events = {};
+  const emitter = new Bottleneck.Events(events);
+  events.on("secondary-limit", state.onSecondaryRateLimit);
+  events.on("rate-limit", state.onRateLimit);
+  events.on(
+    "error",
+    (e) => octokit.log.warn("Error in throttling-plugin limit handler", e)
+  );
+  state.retryLimiter.on("failed", async function(error, info) {
+    const [state2, request, options] = info.args;
+    const { pathname } = new URL(options.url, "http://github.test");
+    const shouldRetryGraphQL = pathname.startsWith("/graphql") && error.status !== 401;
+    if (!(shouldRetryGraphQL || error.status === 403 || error.status === 429)) {
+      return;
+    }
+    const retryCount = ~~request.retryCount;
+    request.retryCount = retryCount;
+    options.request.retryCount = retryCount;
+    const { wantRetry, retryAfter = 0 } = await (async function() {
+      if (/\bsecondary rate\b/i.test(error.message)) {
+        const retryAfter2 = Number(error.response.headers["retry-after"]) || state2.fallbackSecondaryRateRetryAfter;
+        const wantRetry2 = await emitter.trigger(
+          "secondary-limit",
+          retryAfter2,
+          options,
+          octokit,
+          retryCount
+        );
+        return { wantRetry: wantRetry2, retryAfter: retryAfter2 };
+      }
+      if (error.response.headers != null && error.response.headers["x-ratelimit-remaining"] === "0" || (error.response.data?.errors ?? []).some(
+        (error2) => error2.type === "RATE_LIMITED"
+      )) {
+        const rateLimitReset = new Date(
+          ~~error.response.headers["x-ratelimit-reset"] * 1e3
+        ).getTime();
+        const retryAfter2 = Math.max(
+          // Add one second so we retry _after_ the reset time
+          // https://docs.github.com/en/rest/overview/resources-in-the-rest-api?apiVersion=2022-11-28#exceeding-the-rate-limit
+          Math.ceil((rateLimitReset - Date.now()) / 1e3) + 1,
+          0
+        );
+        const wantRetry2 = await emitter.trigger(
+          "rate-limit",
+          retryAfter2,
+          options,
+          octokit,
+          retryCount
+        );
+        return { wantRetry: wantRetry2, retryAfter: retryAfter2 };
+      }
+      return {};
+    })();
+    if (wantRetry) {
+      request.retryCount++;
+      return retryAfter * state2.retryAfterBaseValue;
+    }
+  });
+  octokit.hook.wrap("request", wrapRequest.bind(null, state));
+  return {};
+}
+throttling.VERSION = plugin_throttling_dist_bundle_VERSION;
+throttling.triggersNotification = triggersNotification;
+
+
 ;// CONCATENATED MODULE: ./node_modules/date-fns/locale/en-US/_lib/formatDistance.js
 const formatDistanceLocale = {
   lessThanXSeconds: {
@@ -40847,238 +41077,6 @@ function compareLocalAsc(laterDate, earlierDate) {
 // Fallback for modularized imports:
 /* harmony default export */ const date_fns_differenceInDays = ((/* unused pure expression or super */ null && (differenceInDays)));
 
-// EXTERNAL MODULE: external "node:crypto"
-var external_node_crypto_ = __nccwpck_require__(7598);
-// EXTERNAL MODULE: ./node_modules/bottleneck/light.js
-var light = __nccwpck_require__(3251);
-;// CONCATENATED MODULE: ./node_modules/@octokit/plugin-throttling/dist-bundle/index.js
-// pkg/dist-src/index.js
-
-
-// pkg/dist-src/version.js
-var plugin_throttling_dist_bundle_VERSION = "0.0.0-development";
-
-// pkg/dist-src/wrap-request.js
-var dist_bundle_noop = () => Promise.resolve();
-function wrapRequest(state, request, options) {
-  return state.retryLimiter.schedule(doRequest, state, request, options);
-}
-async function doRequest(state, request, options) {
-  const { pathname } = new URL(options.url, "http://github.test");
-  const isAuth = isAuthRequest(options.method, pathname);
-  const isWrite = !isAuth && options.method !== "GET" && options.method !== "HEAD";
-  const isSearch = options.method === "GET" && pathname.startsWith("/search/");
-  const isGraphQL = pathname.startsWith("/graphql");
-  const retryCount = ~~request.retryCount;
-  const jobOptions = retryCount > 0 ? { priority: 0, weight: 0 } : {};
-  if (state.clustering) {
-    jobOptions.expiration = 1e3 * 60;
-  }
-  if (isWrite || isGraphQL) {
-    await state.write.key(state.id).schedule(jobOptions, dist_bundle_noop);
-  }
-  if (isWrite && state.triggersNotification(pathname)) {
-    await state.notifications.key(state.id).schedule(jobOptions, dist_bundle_noop);
-  }
-  if (isSearch) {
-    await state.search.key(state.id).schedule(jobOptions, dist_bundle_noop);
-  }
-  const req = (isAuth ? state.auth : state.global).key(state.id).schedule(jobOptions, request, options);
-  if (isGraphQL) {
-    const res = await req;
-    if (res.data.errors != null && res.data.errors.some((error) => error.type === "RATE_LIMITED")) {
-      const error = Object.assign(new Error("GraphQL Rate Limit Exceeded"), {
-        response: res,
-        data: res.data
-      });
-      throw error;
-    }
-  }
-  return req;
-}
-function isAuthRequest(method, pathname) {
-  return method === "PATCH" && // https://docs.github.com/en/rest/apps/apps?apiVersion=2022-11-28#create-a-scoped-access-token
-  /^\/applications\/[^/]+\/token\/scoped$/.test(pathname) || method === "POST" && // https://docs.github.com/en/rest/apps/oauth-applications?apiVersion=2022-11-28#reset-a-token
-  (/^\/applications\/[^/]+\/token$/.test(pathname) || // https://docs.github.com/en/rest/apps/apps?apiVersion=2022-11-28#create-an-installation-access-token-for-an-app
-  /^\/app\/installations\/[^/]+\/access_tokens$/.test(pathname) || // https://docs.github.com/en/apps/oauth-apps/building-oauth-apps/authorizing-oauth-apps
-  pathname === "/login/oauth/access_token");
-}
-
-// pkg/dist-src/generated/triggers-notification-paths.js
-var triggers_notification_paths_default = [
-  "/orgs/{org}/invitations",
-  "/orgs/{org}/invitations/{invitation_id}",
-  "/orgs/{org}/teams/{team_slug}/discussions",
-  "/orgs/{org}/teams/{team_slug}/discussions/{discussion_number}/comments",
-  "/repos/{owner}/{repo}/collaborators/{username}",
-  "/repos/{owner}/{repo}/commits/{commit_sha}/comments",
-  "/repos/{owner}/{repo}/issues",
-  "/repos/{owner}/{repo}/issues/{issue_number}/comments",
-  "/repos/{owner}/{repo}/issues/{issue_number}/sub_issue",
-  "/repos/{owner}/{repo}/issues/{issue_number}/sub_issues/priority",
-  "/repos/{owner}/{repo}/pulls",
-  "/repos/{owner}/{repo}/pulls/{pull_number}/comments",
-  "/repos/{owner}/{repo}/pulls/{pull_number}/comments/{comment_id}/replies",
-  "/repos/{owner}/{repo}/pulls/{pull_number}/merge",
-  "/repos/{owner}/{repo}/pulls/{pull_number}/requested_reviewers",
-  "/repos/{owner}/{repo}/pulls/{pull_number}/reviews",
-  "/repos/{owner}/{repo}/releases",
-  "/teams/{team_id}/discussions",
-  "/teams/{team_id}/discussions/{discussion_number}/comments"
-];
-
-// pkg/dist-src/route-matcher.js
-function routeMatcher(paths) {
-  const regexes = paths.map(
-    (path) => path.split("/").map((c) => c.startsWith("{") ? "(?:.+?)" : c).join("/")
-  );
-  const regex2 = `^(?:${regexes.map((r) => `(?:${r})`).join("|")})[^/]*$`;
-  return new RegExp(regex2, "i");
-}
-
-// pkg/dist-src/index.js
-var regex = routeMatcher(triggers_notification_paths_default);
-var triggersNotification = regex.test.bind(regex);
-var groups = {};
-var createGroups = function(Bottleneck, common) {
-  groups.global = new Bottleneck.Group({
-    id: "octokit-global",
-    maxConcurrent: 10,
-    ...common
-  });
-  groups.auth = new Bottleneck.Group({
-    id: "octokit-auth",
-    maxConcurrent: 1,
-    ...common
-  });
-  groups.search = new Bottleneck.Group({
-    id: "octokit-search",
-    maxConcurrent: 1,
-    minTime: 2e3,
-    ...common
-  });
-  groups.write = new Bottleneck.Group({
-    id: "octokit-write",
-    maxConcurrent: 1,
-    minTime: 1e3,
-    ...common
-  });
-  groups.notifications = new Bottleneck.Group({
-    id: "octokit-notifications",
-    maxConcurrent: 1,
-    minTime: 3e3,
-    ...common
-  });
-};
-function throttling(octokit, octokitOptions) {
-  const {
-    enabled = true,
-    Bottleneck = light,
-    id = "no-id",
-    timeout = 1e3 * 60 * 2,
-    // Redis TTL: 2 minutes
-    connection
-  } = octokitOptions.throttle || {};
-  if (!enabled) {
-    return {};
-  }
-  const common = { timeout };
-  if (typeof connection !== "undefined") {
-    common.connection = connection;
-  }
-  if (groups.global == null) {
-    createGroups(Bottleneck, common);
-  }
-  const state = Object.assign(
-    {
-      clustering: connection != null,
-      triggersNotification,
-      fallbackSecondaryRateRetryAfter: 60,
-      retryAfterBaseValue: 1e3,
-      retryLimiter: new Bottleneck(),
-      id,
-      ...groups
-    },
-    octokitOptions.throttle
-  );
-  if (typeof state.onSecondaryRateLimit !== "function" || typeof state.onRateLimit !== "function") {
-    throw new Error(`octokit/plugin-throttling error:
-        You must pass the onSecondaryRateLimit and onRateLimit error handlers.
-        See https://octokit.github.io/rest.js/#throttling
-
-        const octokit = new Octokit({
-          throttle: {
-            onSecondaryRateLimit: (retryAfter, options) => {/* ... */},
-            onRateLimit: (retryAfter, options) => {/* ... */}
-          }
-        })
-    `);
-  }
-  const events = {};
-  const emitter = new Bottleneck.Events(events);
-  events.on("secondary-limit", state.onSecondaryRateLimit);
-  events.on("rate-limit", state.onRateLimit);
-  events.on(
-    "error",
-    (e) => octokit.log.warn("Error in throttling-plugin limit handler", e)
-  );
-  state.retryLimiter.on("failed", async function(error, info) {
-    const [state2, request, options] = info.args;
-    const { pathname } = new URL(options.url, "http://github.test");
-    const shouldRetryGraphQL = pathname.startsWith("/graphql") && error.status !== 401;
-    if (!(shouldRetryGraphQL || error.status === 403 || error.status === 429)) {
-      return;
-    }
-    const retryCount = ~~request.retryCount;
-    request.retryCount = retryCount;
-    options.request.retryCount = retryCount;
-    const { wantRetry, retryAfter = 0 } = await (async function() {
-      if (/\bsecondary rate\b/i.test(error.message)) {
-        const retryAfter2 = Number(error.response.headers["retry-after"]) || state2.fallbackSecondaryRateRetryAfter;
-        const wantRetry2 = await emitter.trigger(
-          "secondary-limit",
-          retryAfter2,
-          options,
-          octokit,
-          retryCount
-        );
-        return { wantRetry: wantRetry2, retryAfter: retryAfter2 };
-      }
-      if (error.response.headers != null && error.response.headers["x-ratelimit-remaining"] === "0" || (error.response.data?.errors ?? []).some(
-        (error2) => error2.type === "RATE_LIMITED"
-      )) {
-        const rateLimitReset = new Date(
-          ~~error.response.headers["x-ratelimit-reset"] * 1e3
-        ).getTime();
-        const retryAfter2 = Math.max(
-          // Add one second so we retry _after_ the reset time
-          // https://docs.github.com/en/rest/overview/resources-in-the-rest-api?apiVersion=2022-11-28#exceeding-the-rate-limit
-          Math.ceil((rateLimitReset - Date.now()) / 1e3) + 1,
-          0
-        );
-        const wantRetry2 = await emitter.trigger(
-          "rate-limit",
-          retryAfter2,
-          options,
-          octokit,
-          retryCount
-        );
-        return { wantRetry: wantRetry2, retryAfter: retryAfter2 };
-      }
-      return {};
-    })();
-    if (wantRetry) {
-      request.retryCount++;
-      return retryAfter * state2.retryAfterBaseValue;
-    }
-  });
-  octokit.hook.wrap("request", wrapRequest.bind(null, state));
-  return {};
-}
-throttling.VERSION = plugin_throttling_dist_bundle_VERSION;
-throttling.triggersNotification = triggersNotification;
-
-
 ;// CONCATENATED MODULE: ./node_modules/mustache/mustache.mjs
 /*!
  * mustache.js - Logic-less {{mustache}} templates with JavaScript
@@ -41845,6 +41843,8 @@ mustache.Writer = Writer;
 
 /* harmony default export */ const mustache_mustache = (mustache);
 
+// EXTERNAL MODULE: external "node:crypto"
+var external_node_crypto_ = __nccwpck_require__(7598);
 ;// CONCATENATED MODULE: ./dist/index.mjs
 
 
@@ -41853,6 +41853,406 @@ mustache.Writer = Writer;
 
 
 
+//#region core/config.ts
+let cachedConfig = null;
+function getConfig() {
+	if (cachedConfig) return cachedConfig;
+	cachedConfig = loadConfig();
+	return cachedConfig;
+}
+/**
+* Helper function to get input with backward compatibility for deprecated names
+* Checks new name first, then falls back to deprecated name with a warning
+*/
+function getInputWithDeprecation(newName, deprecatedName) {
+	const newValue = getInput(newName);
+	const deprecatedValue = getInput(deprecatedName);
+	if (deprecatedValue && !newValue) {
+		warning(`⚠️ The input '${deprecatedName}' is deprecated and will be removed in a future version. Please use '${newName}' instead.`);
+		return deprecatedValue;
+	}
+	return newValue;
+}
+function loadConfig() {
+	const githubToken = getInput("github_token");
+	if (!githubToken) throw new Error("Missing required input: github_token");
+	const discordButtonsEnabled = getInput("discord_buttons_enabled") === "true";
+	const maintainersInput = getInput("maintainers");
+	const maxAssignmentsInput = getInput("max_assignments") || "3";
+	const maxOverallLabelsInput = getInput("max_overall_assignment_labels");
+	const reminderDaysInput = getInput("reminder_days");
+	let reminderDays = "auto";
+	if (reminderDaysInput !== "auto") {
+		const parsed = Number.parseInt(reminderDaysInput, 10);
+		reminderDays = Number.isNaN(parsed) ? "auto" : parsed;
+	}
+	return {
+		githubToken,
+		selfAssignCmd: getInput("self_assign_cmd"),
+		selfUnassignCmd: getInput("self_unassign_cmd"),
+		assignUserCmd: getInput("assign_user_cmd"),
+		unassignUserCmd: getInput("unassign_user_cmd"),
+		assignedLabel: getInput("assigned_label"),
+		requiredLabel: getInput("required_label"),
+		pinLabel: getInput("pin_label"),
+		staleAssignmentLabel: getInput("stale_assignment_label"),
+		daysUntilUnassign: Number(getInput("days_until_unassign")) || 14,
+		maintainers: maintainersInput ? maintainersInput.split(",").map((m) => m.trim()).filter(Boolean) : [],
+		enableAutoSuggestion: getBooleanInput("enable_auto_suggestion"),
+		requireApproval: getBooleanInput("require_approval") || discordButtonsEnabled,
+		discordWebhookUrl: getInput("discord_webhook_url"),
+		discordButtonsEnabled,
+		discordBotToken: getInput("discord_bot_token"),
+		discordChannelId: getInput("discord_channel_id"),
+		discordButtonSecret: getInput("discord_button_secret"),
+		discordHandlerUrl: getInput("discord_handler_url"),
+		allowSelfAssignAuthor: getInput("allow_self_assign_author") !== "false",
+		blockAssignment: getInput("block_assignment") === "true",
+		maxAssignments: maxAssignmentsInput === "unlimited" ? Number.POSITIVE_INFINITY : Number.parseInt(maxAssignmentsInput, 10),
+		maxOverallAssignmentLabels: maxOverallLabelsInput ? maxOverallLabelsInput.split(",").map((l) => l.trim()).filter(Boolean) : [],
+		maxOverallAssignmentCount: Number.parseInt(getInput("max_overall_assignment_count") || "0", 10),
+		enableReminder: getInput("enable_reminder") === "true",
+		reminderDays,
+		assignmentCommentOnEvent: getInput("assignment_comment_on_event") === "true",
+		assignedText: getInputWithDeprecation("assigned_text", "assigned_comment"),
+		assignedNewcomerText: getInputWithDeprecation("assigned_newcomer_text", "assigned_comment_newcomer"),
+		unassignedText: getInputWithDeprecation("unassigned_text", "unassigned_comment"),
+		selfUnassignedText: getInputWithDeprecation("self_unassigned_text", "unassigned_comment") || getInputWithDeprecation("unassigned_text", "unassigned_comment"),
+		alreadyAssignedText: getInputWithDeprecation("already_assigned_text", "already_assigned_comment"),
+		alreadyAssignedPinnedText: getInputWithDeprecation("already_assigned_pinned_text", "already_assigned_comment_pinned"),
+		assignmentSuggestionText: getInputWithDeprecation("assignment_suggestion_text", "assignment_suggestion_comment"),
+		blockAssignmentText: getInputWithDeprecation("block_assignment_text", "block_assignment_comment"),
+		reminderText: getInputWithDeprecation("reminder_text", "reminder_comment"),
+		maxAssignmentsText: getInputWithDeprecation("max_assignments_text", "max_assignments_message"),
+		maxOverallAssignmentText: getInputWithDeprecation("max_overall_assignment_text", "max_overall_assignment_message"),
+		selfAssignAuthorBlockedText: getInputWithDeprecation("self_assign_author_blocked_text", "self_assign_author_blocked_comment"),
+		ignoredUsers: getInput("ignored_users") ? getInput("ignored_users").split(",").map((u) => u.trim()).filter(Boolean) : [],
+		ignoredText: getInputWithDeprecation("ignored_text", "ignored_message"),
+		closedIssueAssignmentText: getInputWithDeprecation("closed_issue_assignment_text", "closed_issue_assignment_comment")
+	};
+}
+//#endregion
+//#region core/octokit-client.ts
+const ThrottledOctokit = Octokit.plugin(throttling);
+function createOctokitClient(token) {
+	return new ThrottledOctokit({
+		auth: token,
+		throttle: {
+			onRateLimit: (retryAfter, options, _octokit, retryCount) => {
+				warning(`Request quota exhausted for request ${options.method} ${options.url}`);
+				if (retryCount < 1) {
+					warning(`Retrying after ${retryAfter} seconds!`);
+					return true;
+				}
+				return false;
+			},
+			onSecondaryRateLimit: (retryAfter, options, _octokit, retryCount) => {
+				warning(`SecondaryRateLimit detected for request ${options.method} ${options.url}`);
+				if (retryCount < 2) {
+					warning(`Secondary rate limit hit. Retrying after ${retryAfter} seconds!`);
+					return true;
+				}
+				return false;
+			}
+		}
+	});
+}
+//#endregion
+//#region services/assignment/assignment-comment.ts
+async function postAssignmentComment(issueNumber, username, config, services, marker) {
+	const { commentService, statsService } = services;
+	const { historyAvailable, ...stats } = await statsService.getContributorStats(username);
+	const isNewcomer = historyAvailable && stats.prs_merged === 0;
+	const useWelcome = isNewcomer && Boolean(config.assignedNewcomerText);
+	const template = useWelcome ? config.assignedNewcomerText : config.assignedText;
+	if (historyAvailable) info(`@${username} is ${isNewcomer ? "a newcomer" : "a returning contributor"} with ${stats.prs_total} PRs (${stats.prs_merged} merged, ${stats.prs_merged_percentage}%). Using the ${useWelcome ? "welcome" : "assignment confirmation"} template.`);
+	else info(`Using the assignment confirmation template for @${username} because PR history is unavailable.`);
+	const data = {
+		total_days: config.daysUntilUnassign,
+		unassigned_date: format(add(/* @__PURE__ */ new Date(), { days: config.daysUntilUnassign }), "dd LLLL y"),
+		handle: username,
+		pin_label: config.pinLabel,
+		...stats
+	};
+	if (marker) {
+		const body = commentService.renderTemplate(template, data);
+		await commentService.createCommentOnce(issueNumber, body, marker);
+	} else await commentService.createTemplatedComment(issueNumber, template, data);
+}
+//#endregion
+//#region services/github/comment-service.ts
+const API_VERSION$2 = "2022-11-28";
+var CommentService = class {
+	constructor(octokit, repoContext) {
+		this.octokit = octokit;
+		this.repoContext = repoContext;
+	}
+	/**
+	* Create a comment on an issue with optional mustache templating
+	*/
+	async createComment(issueNumber, body) {
+		await this.octokit.request("POST /repos/{owner}/{repo}/issues/{issue_number}/comments", {
+			owner: this.repoContext.owner,
+			repo: this.repoContext.repo,
+			issue_number: issueNumber,
+			body,
+			headers: { "X-GitHub-Api-Version": API_VERSION$2 }
+		});
+	}
+	async createCommentOnce(issueNumber, body, marker) {
+		let authenticatedUserId;
+		for (let page = 1;; page++) {
+			const { data } = await this.octokit.request("GET /repos/{owner}/{repo}/issues/{issue_number}/comments", {
+				...this.repoContext,
+				issue_number: issueNumber,
+				per_page: 100,
+				page,
+				headers: { "X-GitHub-Api-Version": API_VERSION$2 }
+			});
+			const matchingComments = data.filter((comment) => comment.user && comment.body?.includes(marker));
+			if (matchingComments.some((comment) => comment.user?.type === "Bot")) return;
+			if (matchingComments.length) {
+				if (authenticatedUserId === void 0) authenticatedUserId = await this.getAuthenticatedUserId();
+				if (authenticatedUserId !== null && matchingComments.some((comment) => comment.user?.id === authenticatedUserId)) return;
+			}
+			if (data.length < 100) break;
+		}
+		await this.createComment(issueNumber, `${body}\n\n${marker}`);
+	}
+	async getAuthenticatedUserId() {
+		const auth = await this.octokit.auth();
+		if (auth && typeof auth === "object" && "tokenType" in auth && (auth.tokenType === "installation" || auth.tokenType === "app")) return null;
+		const { data } = await this.octokit.request("GET /user", { headers: { "X-GitHub-Api-Version": API_VERSION$2 } });
+		return data.id;
+	}
+	/**
+	* Create a comment using a mustache template
+	*/
+	async createTemplatedComment(issueNumber, template, data) {
+		const body = mustache_mustache.render(template, data);
+		await this.createComment(issueNumber, body);
+	}
+	/**
+	* Render a mustache template without posting (useful for checking content)
+	*/
+	renderTemplate(template, data) {
+		return mustache_mustache.render(template, data);
+	}
+};
+//#endregion
+//#region services/github/issue-service.ts
+const API_VERSION$1 = "2022-11-28";
+var IssueService = class {
+	constructor(octokit, repoContext) {
+		this.octokit = octokit;
+		this.repoContext = repoContext;
+	}
+	async addAssignee(issueNumber, username) {
+		await this.octokit.request("POST /repos/{owner}/{repo}/issues/{issue_number}/assignees", {
+			owner: this.repoContext.owner,
+			repo: this.repoContext.repo,
+			issue_number: issueNumber,
+			assignees: [username],
+			headers: { "X-GitHub-Api-Version": API_VERSION$1 }
+		});
+	}
+	async removeAssignee(issueNumber, username) {
+		await this.octokit.request("DELETE /repos/{owner}/{repo}/issues/{issue_number}/assignees", {
+			owner: this.repoContext.owner,
+			repo: this.repoContext.repo,
+			issue_number: issueNumber,
+			assignees: [username],
+			headers: { "X-GitHub-Api-Version": API_VERSION$1 }
+		});
+	}
+	async addLabel(issueNumber, label) {
+		await this.octokit.request("POST /repos/{owner}/{repo}/issues/{issue_number}/labels", {
+			owner: this.repoContext.owner,
+			repo: this.repoContext.repo,
+			issue_number: issueNumber,
+			labels: [label],
+			headers: { "X-GitHub-Api-Version": API_VERSION$1 }
+		});
+	}
+	async removeLabel(issueNumber, label) {
+		try {
+			await this.octokit.request("DELETE /repos/{owner}/{repo}/issues/{issue_number}/labels/{name}", {
+				owner: this.repoContext.owner,
+				repo: this.repoContext.repo,
+				issue_number: issueNumber,
+				name: label,
+				headers: { "X-GitHub-Api-Version": API_VERSION$1 }
+			});
+		} catch {}
+	}
+	async getComments(issueNumber) {
+		return (await this.octokit.request("GET /repos/{owner}/{repo}/issues/{issue_number}/comments", {
+			owner: this.repoContext.owner,
+			repo: this.repoContext.repo,
+			issue_number: issueNumber,
+			headers: { "X-GitHub-Api-Version": API_VERSION$1 }
+		})).data;
+	}
+	async getIssueEvents(issueNumber) {
+		return (await this.octokit.request("GET /repos/{owner}/{repo}/issues/{issue_number}/events", {
+			owner: this.repoContext.owner,
+			repo: this.repoContext.repo,
+			issue_number: issueNumber,
+			per_page: 100,
+			headers: { "X-GitHub-Api-Version": API_VERSION$1 }
+		})).data;
+	}
+	async getLatestAssignmentDate(issueNumber, assigneeLogin, fallbackDate) {
+		if (!assigneeLogin) return fallbackDate;
+		try {
+			const assignedEvents = (await this.getIssueEvents(issueNumber)).filter((e) => e.event === "assigned" && e.assignee?.login === assigneeLogin);
+			if (assignedEvents.length > 0) {
+				const latest = assignedEvents.reduce((a, b) => new Date(a.created_at || 0) > new Date(b.created_at || 0) ? a : b);
+				return new Date(latest.created_at || fallbackDate.toISOString());
+			}
+		} catch {}
+		return fallbackDate;
+	}
+	async searchIssues(query) {
+		const { owner, repo } = this.repoContext;
+		const fullQuery = `repo:${owner}/${repo} ${query}`;
+		return (await this.octokit.request("GET /search/issues", {
+			q: fullQuery,
+			advanced_search: "true",
+			headers: { "X-GitHub-Api-Version": API_VERSION$1 }
+		})).data;
+	}
+	async getAssignmentCount(username) {
+		return (await this.searchIssues(`is:issue is:open assignee:${username}`)).items.length;
+	}
+	async getAssignmentCountPerLabel(username, labels) {
+		const labelCounts = /* @__PURE__ */ new Map();
+		if (labels.length === 0) return labelCounts;
+		for (const label of labels) {
+			const result = await this.searchIssues(`is:issue assignee:${username} label:"${label}"`);
+			labelCounts.set(label, result.total_count || 0);
+		}
+		return labelCounts;
+	}
+	/**
+	* Assign user and add label in parallel
+	*/
+	async assignWithLabel(issueNumber, username, label) {
+		await Promise.all([this.addAssignee(issueNumber, username), this.addLabel(issueNumber, label)]);
+	}
+	/**
+	* Remove assignee and labels in parallel (for unassignment)
+	*/
+	async unassignWithLabels(issueNumber, username, labelsToRemove) {
+		return Promise.allSettled([this.removeAssignee(issueNumber, username), ...labelsToRemove.map((label) => this.removeLabel(issueNumber, label))]);
+	}
+};
+//#endregion
+//#region services/github/team-service.ts
+var TeamService = class {
+	constructor(octokit) {
+		this.octokit = octokit;
+	}
+	/**
+	* Get members of a GitHub team
+	*/
+	async getTeamMembers(org, teamSlug) {
+		try {
+			return (await this.octokit.request("GET /orgs/{org}/teams/{team_slug}/members", {
+				org,
+				team_slug: teamSlug
+			})).data.map((m) => m.login);
+		} catch (error) {
+			warning(`Failed to fetch members for team @${org}/${teamSlug}. Ensure the token has read:org permissions. Error: ${error}`);
+			return [];
+		}
+	}
+	/**
+	* Resolve a list of maintainers that may include team references
+	* Team references use format: @org/team-name
+	*
+	* @param maintainers - Array of usernames or team references
+	* @returns Array of resolved usernames
+	*/
+	async resolveMaintainers(maintainers) {
+		const resolvedMaintainers = /* @__PURE__ */ new Set();
+		for (const maintainer of maintainers) if (maintainer.startsWith("@") && maintainer.includes("/")) {
+			const [org, team] = maintainer.substring(1).split("/");
+			const members = await this.getTeamMembers(org, team);
+			for (const member of members) resolvedMaintainers.add(member);
+		} else resolvedMaintainers.add(maintainer);
+		return Array.from(resolvedMaintainers);
+	}
+	/**
+	* Check if a user is in the maintainers list (resolving teams if needed)
+	*/
+	async isMaintainer(username, maintainers) {
+		return (await this.resolveMaintainers(maintainers)).includes(username);
+	}
+};
+//#endregion
+//#region services/github/stats-service.ts
+const API_VERSION = "2022-11-28";
+var StatsService = class {
+	constructor(octokit, repoContext) {
+		this.octokit = octokit;
+		this.repoContext = repoContext;
+	}
+	/**
+	* Get PR statistics for a contributor in the repository
+	*/
+	async getContributorStats(username) {
+		try {
+			const allPrs = await this.searchPullRequests(`is:pr author:${username}`);
+			const mergedPrs = await this.searchPullRequests(`is:pr author:${username} is:merged`);
+			const total = allPrs.total_count;
+			const merged = mergedPrs.total_count;
+			return {
+				historyAvailable: true,
+				prs_total: total,
+				prs_merged: merged,
+				prs_unmerged: total - merged,
+				prs_merged_percentage: total > 0 ? Math.round(merged / total * 100) : 0
+			};
+		} catch (error) {
+			warning(`Failed to fetch PR stats for @${username}: ${error}`);
+			return {
+				historyAvailable: false,
+				prs_total: 0,
+				prs_merged: 0,
+				prs_unmerged: 0,
+				prs_merged_percentage: 0
+			};
+		}
+	}
+	/**
+	* Search for pull requests
+	*/
+	async searchPullRequests(query) {
+		const { owner, repo } = this.repoContext;
+		const fullQuery = `repo:${owner}/${repo} ${query}`;
+		return (await this.octokit.request("GET /search/issues", {
+			q: fullQuery,
+			advanced_search: "true",
+			headers: { "X-GitHub-Api-Version": API_VERSION }
+		})).data;
+	}
+};
+//#endregion
+//#region handlers/assignment-handler.ts
+async function handleAssignment() {
+	const { action, assignee, issue } = github_context.payload;
+	if (action !== "assigned" || !issue || !assignee?.login) return;
+	if (issue.pull_request || assignee.type === "Bot") return;
+	const config = getConfig();
+	const octokit = createOctokitClient(config.githubToken);
+	const repo = github_context.repo;
+	await postAssignmentComment(issue.number, assignee.login, config, {
+		commentService: new CommentService(octokit, repo),
+		statsService: new StatsService(octokit, repo)
+	}, `<!-- assignment-comment:${github_context.runId} -->`);
+}
+//#endregion
 //#region commands/assign-user.command.ts
 var AssignUserCommand = class {
 	constructor(parsedCommand) {
@@ -41860,8 +42260,8 @@ var AssignUserCommand = class {
 	}
 	async execute(context, services) {
 		const { issue, config } = context;
-		const { issueService, commentService, newcomerChecker, statsService } = services;
-		const targetUsername = this.parsedCommand.targetUsername;
+		const { issueService } = services;
+		const targetUsername = this.parsedCommand.targetUsername?.trim();
 		info(`Starting issue assignment to user`);
 		if (!targetUsername) {
 			info(`No valid user handle found after /assign command`);
@@ -41872,21 +42272,11 @@ var AssignUserCommand = class {
 			};
 		}
 		info(`🤖 Assigning @${targetUsername} to issue #${issue?.number}`);
-		const isNewcomer = await newcomerChecker.isNewcomer(targetUsername);
-		const commentTemplate = isNewcomer ? config.assignedNewcomerText : config.assignedText;
-		info(`🤖 User @${targetUsername} is ${isNewcomer ? "a newcomer" : "a returning contributor"}`);
-		const stats = await statsService.getContributorStats(targetUsername);
-		info(`🤖 @${targetUsername} has ${stats.prs_total} PRs (${stats.prs_merged} merged, ${stats.prs_merged_percentage}%)`);
-		await Promise.all([issueService.assignWithLabel(Number(issue?.number), targetUsername.trim(), config.assignedLabel), commentService.createTemplatedComment(Number(issue?.number), commentTemplate, {
-			total_days: config.daysUntilUnassign,
-			unassigned_date: format(add(/* @__PURE__ */ new Date(), { days: config.daysUntilUnassign }), "dd LLLL y"),
-			handle: targetUsername,
-			pin_label: config.pinLabel,
-			prs_total: stats.prs_total,
-			prs_merged: stats.prs_merged,
-			prs_unmerged: stats.prs_unmerged,
-			prs_merged_percentage: stats.prs_merged_percentage
-		})]);
+		const issueNumber = Number(issue?.number);
+		await issueService.assignWithLabel(issueNumber, targetUsername, config.assignedLabel);
+		const targetLogin = targetUsername.toLowerCase();
+		const alreadyAssigned = issue?.assignees?.some(({ login }) => login.toLowerCase() === targetLogin) || issue?.assignee?.login.toLowerCase() === targetLogin;
+		if (!config.assignmentCommentOnEvent || alreadyAssigned) await postAssignmentComment(issueNumber, targetUsername, config, services);
 		info(`🤖 Issue #${issue?.number} assigned!`);
 		setOutput("assigned", "yes");
 		return {
@@ -42023,7 +42413,7 @@ var CommandParser = class {
 var SelfAssignCommand = class {
 	async execute(context, services) {
 		const { issue, comment, config } = context;
-		const { issueService, commentService, validator, newcomerChecker, statsService } = services;
+		const { issueService, commentService, validator } = services;
 		const username = comment?.user?.login;
 		info(`🤖 Starting assignment for issue #${issue?.number} in repo "${context.repoOwner}/${context.repoName}"`);
 		const validation = await validator.validateAssignment({
@@ -42084,21 +42474,9 @@ var SelfAssignCommand = class {
 			};
 		}
 		info(`🤖 Assigning @${username} to issue #${issue?.number}`);
-		const isNewcomer = await newcomerChecker.isNewcomer(username);
-		const commentTemplate = isNewcomer ? config.assignedNewcomerText : config.assignedText;
-		info(`🤖 User @${username} is ${isNewcomer ? "a newcomer" : "a returning contributor"}`);
-		const stats = await statsService.getContributorStats(username);
-		info(`🤖 @${username} has ${stats.prs_total} PRs (${stats.prs_merged} merged, ${stats.prs_merged_percentage}%)`);
-		await Promise.all([issueService.assignWithLabel(Number(issue?.number), username, config.assignedLabel), commentService.createTemplatedComment(Number(issue?.number), commentTemplate, {
-			total_days: config.daysUntilUnassign,
-			unassigned_date: format(add(/* @__PURE__ */ new Date(), { days: config.daysUntilUnassign }), "dd LLLL y"),
-			handle: username,
-			pin_label: config.pinLabel,
-			prs_total: stats.prs_total,
-			prs_merged: stats.prs_merged,
-			prs_unmerged: stats.prs_unmerged,
-			prs_merged_percentage: stats.prs_merged_percentage
-		})]);
+		const issueNumber = Number(issue?.number);
+		await issueService.assignWithLabel(issueNumber, username, config.assignedLabel);
+		if (!config.assignmentCommentOnEvent) await postAssignmentComment(issueNumber, username, config, services);
 		info(`🤖 Issue #${issue?.number} assigned!`);
 		setOutput("assigned", "yes");
 		return {
@@ -42433,110 +42811,6 @@ var RequestAssignmentCommand = class {
 	}
 };
 //#endregion
-//#region core/config.ts
-let cachedConfig = null;
-function getConfig() {
-	if (cachedConfig) return cachedConfig;
-	cachedConfig = loadConfig();
-	return cachedConfig;
-}
-/**
-* Helper function to get input with backward compatibility for deprecated names
-* Checks new name first, then falls back to deprecated name with a warning
-*/
-function getInputWithDeprecation(newName, deprecatedName) {
-	const newValue = getInput(newName);
-	const deprecatedValue = getInput(deprecatedName);
-	if (deprecatedValue && !newValue) {
-		warning(`⚠️ The input '${deprecatedName}' is deprecated and will be removed in a future version. Please use '${newName}' instead.`);
-		return deprecatedValue;
-	}
-	return newValue;
-}
-function loadConfig() {
-	const githubToken = getInput("github_token");
-	if (!githubToken) throw new Error("Missing required input: github_token");
-	const discordButtonsEnabled = getInput("discord_buttons_enabled") === "true";
-	const maintainersInput = getInput("maintainers");
-	const maxAssignmentsInput = getInput("max_assignments") || "3";
-	const maxOverallLabelsInput = getInput("max_overall_assignment_labels");
-	const reminderDaysInput = getInput("reminder_days");
-	let reminderDays = "auto";
-	if (reminderDaysInput !== "auto") {
-		const parsed = Number.parseInt(reminderDaysInput, 10);
-		reminderDays = Number.isNaN(parsed) ? "auto" : parsed;
-	}
-	return {
-		githubToken,
-		selfAssignCmd: getInput("self_assign_cmd"),
-		selfUnassignCmd: getInput("self_unassign_cmd"),
-		assignUserCmd: getInput("assign_user_cmd"),
-		unassignUserCmd: getInput("unassign_user_cmd"),
-		assignedLabel: getInput("assigned_label"),
-		requiredLabel: getInput("required_label"),
-		pinLabel: getInput("pin_label"),
-		staleAssignmentLabel: getInput("stale_assignment_label"),
-		daysUntilUnassign: Number(getInput("days_until_unassign")) || 14,
-		maintainers: maintainersInput ? maintainersInput.split(",").map((m) => m.trim()).filter(Boolean) : [],
-		enableAutoSuggestion: getBooleanInput("enable_auto_suggestion"),
-		requireApproval: getBooleanInput("require_approval") || discordButtonsEnabled,
-		discordWebhookUrl: getInput("discord_webhook_url"),
-		discordButtonsEnabled,
-		discordBotToken: getInput("discord_bot_token"),
-		discordChannelId: getInput("discord_channel_id"),
-		discordButtonSecret: getInput("discord_button_secret"),
-		discordHandlerUrl: getInput("discord_handler_url"),
-		allowSelfAssignAuthor: getInput("allow_self_assign_author") !== "false",
-		blockAssignment: getInput("block_assignment") === "true",
-		maxAssignments: maxAssignmentsInput === "unlimited" ? Number.POSITIVE_INFINITY : Number.parseInt(maxAssignmentsInput, 10),
-		maxOverallAssignmentLabels: maxOverallLabelsInput ? maxOverallLabelsInput.split(",").map((l) => l.trim()).filter(Boolean) : [],
-		maxOverallAssignmentCount: Number.parseInt(getInput("max_overall_assignment_count") || "0", 10),
-		enableReminder: getInput("enable_reminder") === "true",
-		reminderDays,
-		assignedText: getInputWithDeprecation("assigned_text", "assigned_comment"),
-		assignedNewcomerText: getInputWithDeprecation("assigned_newcomer_text", "assigned_comment_newcomer"),
-		unassignedText: getInputWithDeprecation("unassigned_text", "unassigned_comment"),
-		selfUnassignedText: getInputWithDeprecation("self_unassigned_text", "unassigned_comment") || getInputWithDeprecation("unassigned_text", "unassigned_comment"),
-		alreadyAssignedText: getInputWithDeprecation("already_assigned_text", "already_assigned_comment"),
-		alreadyAssignedPinnedText: getInputWithDeprecation("already_assigned_pinned_text", "already_assigned_comment_pinned"),
-		assignmentSuggestionText: getInputWithDeprecation("assignment_suggestion_text", "assignment_suggestion_comment"),
-		blockAssignmentText: getInputWithDeprecation("block_assignment_text", "block_assignment_comment"),
-		reminderText: getInputWithDeprecation("reminder_text", "reminder_comment"),
-		maxAssignmentsText: getInputWithDeprecation("max_assignments_text", "max_assignments_message"),
-		maxOverallAssignmentText: getInputWithDeprecation("max_overall_assignment_text", "max_overall_assignment_message"),
-		selfAssignAuthorBlockedText: getInputWithDeprecation("self_assign_author_blocked_text", "self_assign_author_blocked_comment"),
-		ignoredUsers: getInput("ignored_users") ? getInput("ignored_users").split(",").map((u) => u.trim()).filter(Boolean) : [],
-		ignoredText: getInputWithDeprecation("ignored_text", "ignored_message"),
-		closedIssueAssignmentText: getInputWithDeprecation("closed_issue_assignment_text", "closed_issue_assignment_comment")
-	};
-}
-//#endregion
-//#region core/octokit-client.ts
-const ThrottledOctokit = Octokit.plugin(throttling);
-function createOctokitClient(token) {
-	return new ThrottledOctokit({
-		auth: token,
-		throttle: {
-			onRateLimit: (retryAfter, options, _octokit, retryCount) => {
-				warning(`Request quota exhausted for request ${options.method} ${options.url}`);
-				if (retryCount < 1) {
-					warning(`Retrying after ${retryAfter} seconds!`);
-					return true;
-				}
-				return false;
-			},
-			onSecondaryRateLimit: (retryAfter, options, _octokit, retryCount) => {
-				warning(`SecondaryRateLimit detected for request ${options.method} ${options.url}`);
-				if (retryCount < 2) {
-					warning(`Secondary rate limit hit. Retrying after ${retryAfter} seconds!`);
-					return true;
-				}
-				return false;
-			}
-		}
-	});
-}
-//#endregion
 //#region services/assignment/assignment-validator.ts
 var AssignmentValidator = class {
 	constructor(issueService, config) {
@@ -42698,269 +42972,6 @@ var AssignmentValidator = class {
 	}
 };
 //#endregion
-//#region services/assignment/newcomer-checker.ts
-var NewcomerChecker = class {
-	constructor(issueService) {
-		this.issueService = issueService;
-	}
-	/**
-	* Check if a user is a newcomer (has never opened a PR in this repo)
-	*/
-	async isNewcomer(username) {
-		try {
-			return (await this.issueService.searchIssues(`is:pr author:${username}`)).total_count === 0;
-		} catch (error) {
-			warning(`Failed to check PR history for @${username}: ${error}`);
-			return false;
-		}
-	}
-};
-//#endregion
-//#region services/github/comment-service.ts
-const API_VERSION$2 = "2022-11-28";
-var CommentService = class {
-	constructor(octokit, repoContext) {
-		this.octokit = octokit;
-		this.repoContext = repoContext;
-	}
-	/**
-	* Create a comment on an issue with optional mustache templating
-	*/
-	async createComment(issueNumber, body) {
-		await this.octokit.request("POST /repos/{owner}/{repo}/issues/{issue_number}/comments", {
-			owner: this.repoContext.owner,
-			repo: this.repoContext.repo,
-			issue_number: issueNumber,
-			body,
-			headers: { "X-GitHub-Api-Version": API_VERSION$2 }
-		});
-	}
-	async createCommentOnce(issueNumber, body, marker) {
-		for (let page = 1;; page++) {
-			const { data } = await this.octokit.request("GET /repos/{owner}/{repo}/issues/{issue_number}/comments", {
-				...this.repoContext,
-				issue_number: issueNumber,
-				per_page: 100,
-				page,
-				headers: { "X-GitHub-Api-Version": API_VERSION$2 }
-			});
-			if (data.some((comment) => comment.user?.type === "Bot" && comment.body?.includes(marker))) return;
-			if (data.length < 100) break;
-		}
-		await this.createComment(issueNumber, `${body}\n\n${marker}`);
-	}
-	/**
-	* Create a comment using a mustache template
-	*/
-	async createTemplatedComment(issueNumber, template, data) {
-		const body = mustache_mustache.render(template, data);
-		await this.createComment(issueNumber, body);
-	}
-	/**
-	* Render a mustache template without posting (useful for checking content)
-	*/
-	renderTemplate(template, data) {
-		return mustache_mustache.render(template, data);
-	}
-};
-//#endregion
-//#region services/github/issue-service.ts
-const API_VERSION$1 = "2022-11-28";
-var IssueService = class {
-	constructor(octokit, repoContext) {
-		this.octokit = octokit;
-		this.repoContext = repoContext;
-	}
-	async addAssignee(issueNumber, username) {
-		await this.octokit.request("POST /repos/{owner}/{repo}/issues/{issue_number}/assignees", {
-			owner: this.repoContext.owner,
-			repo: this.repoContext.repo,
-			issue_number: issueNumber,
-			assignees: [username],
-			headers: { "X-GitHub-Api-Version": API_VERSION$1 }
-		});
-	}
-	async removeAssignee(issueNumber, username) {
-		await this.octokit.request("DELETE /repos/{owner}/{repo}/issues/{issue_number}/assignees", {
-			owner: this.repoContext.owner,
-			repo: this.repoContext.repo,
-			issue_number: issueNumber,
-			assignees: [username],
-			headers: { "X-GitHub-Api-Version": API_VERSION$1 }
-		});
-	}
-	async addLabel(issueNumber, label) {
-		await this.octokit.request("POST /repos/{owner}/{repo}/issues/{issue_number}/labels", {
-			owner: this.repoContext.owner,
-			repo: this.repoContext.repo,
-			issue_number: issueNumber,
-			labels: [label],
-			headers: { "X-GitHub-Api-Version": API_VERSION$1 }
-		});
-	}
-	async removeLabel(issueNumber, label) {
-		try {
-			await this.octokit.request("DELETE /repos/{owner}/{repo}/issues/{issue_number}/labels/{name}", {
-				owner: this.repoContext.owner,
-				repo: this.repoContext.repo,
-				issue_number: issueNumber,
-				name: label,
-				headers: { "X-GitHub-Api-Version": API_VERSION$1 }
-			});
-		} catch {}
-	}
-	async getComments(issueNumber) {
-		return (await this.octokit.request("GET /repos/{owner}/{repo}/issues/{issue_number}/comments", {
-			owner: this.repoContext.owner,
-			repo: this.repoContext.repo,
-			issue_number: issueNumber,
-			headers: { "X-GitHub-Api-Version": API_VERSION$1 }
-		})).data;
-	}
-	async getIssueEvents(issueNumber) {
-		return (await this.octokit.request("GET /repos/{owner}/{repo}/issues/{issue_number}/events", {
-			owner: this.repoContext.owner,
-			repo: this.repoContext.repo,
-			issue_number: issueNumber,
-			per_page: 100,
-			headers: { "X-GitHub-Api-Version": API_VERSION$1 }
-		})).data;
-	}
-	async getLatestAssignmentDate(issueNumber, assigneeLogin, fallbackDate) {
-		if (!assigneeLogin) return fallbackDate;
-		try {
-			const assignedEvents = (await this.getIssueEvents(issueNumber)).filter((e) => e.event === "assigned" && e.assignee?.login === assigneeLogin);
-			if (assignedEvents.length > 0) {
-				const latest = assignedEvents.reduce((a, b) => new Date(a.created_at || 0) > new Date(b.created_at || 0) ? a : b);
-				return new Date(latest.created_at || fallbackDate.toISOString());
-			}
-		} catch {}
-		return fallbackDate;
-	}
-	async searchIssues(query) {
-		const { owner, repo } = this.repoContext;
-		const fullQuery = `repo:${owner}/${repo} ${query}`;
-		return (await this.octokit.request("GET /search/issues", {
-			q: fullQuery,
-			advanced_search: "true",
-			headers: { "X-GitHub-Api-Version": API_VERSION$1 }
-		})).data;
-	}
-	async getAssignmentCount(username) {
-		return (await this.searchIssues(`is:issue is:open assignee:${username}`)).items.length;
-	}
-	async getAssignmentCountPerLabel(username, labels) {
-		const labelCounts = /* @__PURE__ */ new Map();
-		if (labels.length === 0) return labelCounts;
-		for (const label of labels) {
-			const result = await this.searchIssues(`is:issue assignee:${username} label:"${label}"`);
-			labelCounts.set(label, result.total_count || 0);
-		}
-		return labelCounts;
-	}
-	/**
-	* Assign user and add label in parallel
-	*/
-	async assignWithLabel(issueNumber, username, label) {
-		await Promise.all([this.addAssignee(issueNumber, username), this.addLabel(issueNumber, label)]);
-	}
-	/**
-	* Remove assignee and labels in parallel (for unassignment)
-	*/
-	async unassignWithLabels(issueNumber, username, labelsToRemove) {
-		return Promise.allSettled([this.removeAssignee(issueNumber, username), ...labelsToRemove.map((label) => this.removeLabel(issueNumber, label))]);
-	}
-};
-//#endregion
-//#region services/github/team-service.ts
-var TeamService = class {
-	constructor(octokit) {
-		this.octokit = octokit;
-	}
-	/**
-	* Get members of a GitHub team
-	*/
-	async getTeamMembers(org, teamSlug) {
-		try {
-			return (await this.octokit.request("GET /orgs/{org}/teams/{team_slug}/members", {
-				org,
-				team_slug: teamSlug
-			})).data.map((m) => m.login);
-		} catch (error) {
-			warning(`Failed to fetch members for team @${org}/${teamSlug}. Ensure the token has read:org permissions. Error: ${error}`);
-			return [];
-		}
-	}
-	/**
-	* Resolve a list of maintainers that may include team references
-	* Team references use format: @org/team-name
-	*
-	* @param maintainers - Array of usernames or team references
-	* @returns Array of resolved usernames
-	*/
-	async resolveMaintainers(maintainers) {
-		const resolvedMaintainers = /* @__PURE__ */ new Set();
-		for (const maintainer of maintainers) if (maintainer.startsWith("@") && maintainer.includes("/")) {
-			const [org, team] = maintainer.substring(1).split("/");
-			const members = await this.getTeamMembers(org, team);
-			for (const member of members) resolvedMaintainers.add(member);
-		} else resolvedMaintainers.add(maintainer);
-		return Array.from(resolvedMaintainers);
-	}
-	/**
-	* Check if a user is in the maintainers list (resolving teams if needed)
-	*/
-	async isMaintainer(username, maintainers) {
-		return (await this.resolveMaintainers(maintainers)).includes(username);
-	}
-};
-//#endregion
-//#region services/github/stats-service.ts
-const API_VERSION = "2022-11-28";
-var StatsService = class {
-	constructor(octokit, repoContext) {
-		this.octokit = octokit;
-		this.repoContext = repoContext;
-	}
-	/**
-	* Get PR statistics for a contributor in the repository
-	*/
-	async getContributorStats(username) {
-		try {
-			const allPrs = await this.searchPullRequests(`is:pr author:${username}`);
-			const mergedPrs = await this.searchPullRequests(`is:pr author:${username} is:merged`);
-			const total = allPrs.total_count;
-			const merged = mergedPrs.total_count;
-			return {
-				prs_total: total,
-				prs_merged: merged,
-				prs_unmerged: total - merged,
-				prs_merged_percentage: total > 0 ? Math.round(merged / total * 100) : 0
-			};
-		} catch (error) {
-			warning(`Failed to fetch PR stats for @${username}: ${error}`);
-			return {
-				prs_total: 0,
-				prs_merged: 0,
-				prs_unmerged: 0,
-				prs_merged_percentage: 0
-			};
-		}
-	}
-	/**
-	* Search for pull requests
-	*/
-	async searchPullRequests(query) {
-		const { owner, repo } = this.repoContext;
-		const fullQuery = `repo:${owner}/${repo} ${query}`;
-		return (await this.octokit.request("GET /search/issues", {
-			q: fullQuery,
-			advanced_search: "true",
-			headers: { "X-GitHub-Api-Version": API_VERSION }
-		})).data;
-	}
-};
-//#endregion
 //#region handlers/comment-handler.ts
 var CommentHandler = class {
 	constructor() {
@@ -42980,8 +42991,7 @@ var CommentHandler = class {
 			commentService,
 			teamService: this.teamService,
 			statsService: new StatsService(this.octokit, repoContext),
-			validator: new AssignmentValidator(issueService, this.config),
-			newcomerChecker: new NewcomerChecker(issueService)
+			validator: new AssignmentValidator(issueService, this.config)
 		};
 		this.parser = new CommandParser(this.config);
 	}
@@ -43291,6 +43301,7 @@ var ScheduleHandler = class {
 	const event = github_context.eventName;
 	try {
 		if (event === "issue_comment") await new CommentHandler().handle_issue_comment();
+		else if (event === "issues") await handleAssignment();
 		else if (event === "workflow_dispatch" || event === "schedule") await new ScheduleHandler().handle_unassignments();
 		else return;
 	} catch (error) {

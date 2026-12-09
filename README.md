@@ -124,8 +124,9 @@ Various inputs are defined in action.yml to let you configure the action:
 | `required_label`                  | If set, the issue must have this label to be assigned.                                                                                                                                                      | `''`                                                                             |
 | `days_until_unassign`             | The span of time between a user assigning themselves to the issue being unassigned automatically by the action.                                                                                             | `7`                                                                              |
 | `pin_label`                       | A label that prevents the user from being unassigned, typically for issues that are expected to take a long time.                                                                                           | `📌 Pinned`                                                                      |
-| `assigned_text`                   | The comment posted after a returning contributor (has opened a PR before) has assigned themselves to an issue.                                                                                              | Customizable                                                                     |
-| `assigned_newcomer_text`          | The comment posted after a first-time contributor (has never opened a PR) has assigned themselves to an issue. Provides a welcoming message with helpful resources for new contributors.                    | Customizable welcome message                                                     |
+| `assignment_comment_on_event`    | Defer assignment comments from commands to a separate `issues: assigned` run. Use this for commands authenticated with a GitHub App or personal access token. | `false` |
+| `assigned_text`                   | The thank-you comment for an assignee with a merged PR in this repository. | Customizable |
+| `assigned_newcomer_text`          | The welcome comment for an assignee with no merged PRs in this repository. | Customizable welcome message |
 | `already_assigned_text`           | The comment posted when a user tries to assign themselves to an issue that is already assigned                                                                                                              | Customizable in the workflow file you're going to create.                        |
 | `already_assigned_pinned_text`    | The comment posted when a user tries to assign themselves to a pinned issue that is already assigned                                                                                                        | Customizable message for pinned issues that won't be auto-unassigned.            |
 | `unassigned_text`                 | The comment posted after a user is unassigned from an issue (by maintainer or due to inactivity).                                                                                                           | Customizable in the workflow file you're going to create.                        |
@@ -195,6 +196,20 @@ Replace `<commit-sha>` with a built commit from this fork. Detection needs only
 issue-read permission; maintainer mutation commands need issue-write permission.
 Use `comment_id` to deduplicate edited comments in the approval integration, and
 recheck issue state and assignees before assigning after approval.
+
+### Contributor messages after assignment
+
+Run the action on `issues: assigned` to post `assigned_newcomer_text` or `assigned_text`
+on the GitHub issue after a Discord approval or a direct GitHub assignment. The
+workflow needs `issues: write` to post the comment and `pull-requests: read` to
+look up merged PRs. Use the [Discord buttons workflow](examples/assignment-requests.yml)
+or the [GitHub review workflow](examples/github-review.yml).
+
+When `/assign` or `/assign-me` assigns a contributor using a GitHub App or personal
+access token, set `assignment_comment_on_event: "true"` on the comment-triggered
+action so only the assignment-triggered run sends the contributor message. Keep
+the default when commands use `GITHUB_TOKEN`. Assignments made with that token
+do not start another workflow run.
 
 ## Discord assignment request notifications
 
